@@ -142,7 +142,7 @@ $(AUTOLOADS): $(LISP_FILES) $(SOURCE_LIST) $(BUILD_FILE)
 
 $(ELC_FILES) &: $(COMPILE_DEPS) $(SOURCE_LIST) $(BUILD_FILE)
 	$(EMACS_BATCH) \
-		$(addprefix -L ,$(PACKAGE_DIRS) $(EMACS_LOAD_PATH)) \
+		$(addprefix -L ,$(LISP_DIR) $(addprefix lisp/,$(PACKAGE_DEPS_$(PACKAGE))) $(EMACS_LOAD_PATH)) \
 		--eval '(setq byte-compile-error-on-warn t load-prefer-newer t)' \
 		-f batch-byte-compile $(LISP_FILES)
 
