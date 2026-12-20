@@ -30,6 +30,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'tessera-x)
 
 (defvar mu4e--mark-map)
@@ -129,13 +130,15 @@ Inspect the full result buffer, preserving its narrowing and point."
        (lambda (message)
          (let ((id (plist-get message :docid))
                (level
-                (if (and mu4e-search-threads
-                         (not (mu4e~headers-thread-root-p message)))
+                (if mu4e-search-threads
                     (or (plist-get (plist-get message :meta) :level)
                         0)
                   0)))
            (unless (gethash id seen)
              (puthash id t seen)
+             (when (or (not mu4e-search-threads)
+                       (mu4e~headers-thread-root-p message))
+               (setq stack nil))
              (setq stack
                    (tessera-x-native-parent-stack
                     (or (car (tessera-x-message-ids
@@ -163,15 +166,16 @@ Inspect the full result buffer, preserving its narrowing and point."
    ((derived-mode-p 'mu4e-main-mode)
     (let ((position (line-beginning-position))
           (end (line-end-position))
+          (items (mu4e-query-items))
           query)
       (while (and (< position end) (not query))
-        (let ((help (get-text-property position 'help-echo)))
-          (when (and (stringp help)
-                     (cl-find help (mu4e-query-items)
-                              :key (lambda (item)
-                                     (plist-get item :query))
-                              :test #'equal))
-            (setq query help)))
+        (when-let* ((help (get-text-property position 'help-echo))
+                    ((stringp help))
+                    (item (cl-find help items
+                                   :key (lambda (item)
+                                          (plist-get item :query))
+                                   :test #'equal)))
+          (setq query (or (plist-get item :effective-query) help)))
         (setq position (next-single-property-change
                         position 'help-echo nil end)))
       (or query (user-error "Point is not on a mu4e query item"))))
@@ -189,134 +193,111 @@ Inspect the full result buffer, preserving its narrowing and point."
 (defun tessera-x-mu4e--finish-context (context items)
   "Read local bodies in ITEMS and publish CONTEXT."
   (when (tessera-x-context-pending-p context)
-    (condition-case err
-        (progn
-          (dolist (item items) (tessera-x-mu4e--read-body item))
-          (setf (tessera-x-context-items context)
-                (tessera-x-group-threads items))
-          (tessera-x-context-finish context))
-      (quit
-       (when (tessera-x-context-pending-p context)
-         (with-current-buffer (tessera-x-context-source context)
-           (tessera-x-cancel-context)))
-       (signal (car err) (cdr err)))
-      (error (tessera-x-context-fail
-              context (error-message-string err))))))
+    (tessera-x--run-context
+     context
+     (lambda ()
+       (tessera-x--finish-threaded-context
+        context items #'tessera-x-mu4e--read-body)))))
 
 ;;;; Query lifecycle and callbacks
 
 (defun tessera-x-mu4e--cancel-query (process output errors)
   "Stop PROCESS and release OUTPUT and ERRORS buffers."
   (when (process-live-p process)
-    (tessera-x--cleanup-call #'delete-process process))
+    (tessera-x--cleanup-process process))
   (dolist (buffer (list output errors))
-    (when (buffer-live-p buffer)
-      (tessera-x--cleanup-call #'kill-buffer buffer))))
+    (tessera-x--kill-buffer buffer)))
 
-(defun tessera-x-mu4e--query-done (process _event)
-  "Publish the context attached to finished PROCESS."
-  (when (memq (process-status process) '(exit signal))
-    (let ((context (process-get process 'context))
-          (anchor (process-get process 'anchor)))
-      (when (and context (tessera-x-context-pending-p context))
-        (condition-case err
-            (let ((items nil)
-                  (status (process-status process))
-                  (code (process-exit-status process)))
-              ;; mu exits 2 when the query has no matches.
-              (unless (and (eq status 'exit) (memq code '(0 2)))
-                (error "mu find failed (%s %d): %s"
-                       status code
-                       (with-current-buffer
-                           (process-get process 'errors)
-                         (buffer-string))))
-              (with-current-buffer (process-buffer process)
-                (goto-char (point-min))
-                (skip-chars-forward " \t\r\n")
-                (while (not (eobp))
-                  (let ((message (read (current-buffer))))
-                    (unless (and (listp message)
-                                 (stringp (plist-get message :path)))
-                      (error "Unexpected mu message record"))
-                    (push (tessera-x-mu4e--item message) items))
-                  (skip-chars-forward " \t\r\n")))
-              (setq items (nreverse items))
-              (when anchor
-                (let ((seen (make-hash-table :test #'equal)))
-                  (setq items
-                        (cl-remove-if
-                         (lambda (item)
-                           (let ((id (tessera-x--identity item)))
-                             (prog1 (gethash id seen)
-                               (puthash id t seen))))
-                         (append (tessera-x-context-items context)
-                                 items)))
-                  (setq items
-                        (tessera-x-subthread
-                         items
-                         (cl-find (tessera-x-item-message-id anchor)
-                                  items :test #'equal
-                                  :key
-                                  #'tessera-x-item-message-id)))))
-              (tessera-x-mu4e--finish-context context items))
-          (quit
-           (when (tessera-x-context-pending-p context)
-             (with-current-buffer (tessera-x-context-source context)
-               (tessera-x-cancel-context)))
-           (signal (car err) (cdr err)))
-          (error (tessera-x-context-fail
-                  context (error-message-string err))))))))
+(defun tessera-x-mu4e--query-done (process context anchor errors)
+  "Publish CONTEXT from finished PROCESS, using ANCHOR and ERRORS."
+  (when (and (memq (process-status process) '(exit signal))
+             (tessera-x-context-pending-p context))
+    (tessera-x--run-context
+     context
+     (lambda ()
+       (let ((items nil)
+             (status (process-status process))
+             (code (process-exit-status process)))
+         ;; mu exits 2 when the query has no matches.
+         (unless (and (eq status 'exit) (memq code '(0 2)))
+           (error "mu find failed (%s %d): %s"
+                  status code
+                  (with-current-buffer errors (buffer-string))))
+         (with-current-buffer (process-buffer process)
+           (goto-char (point-min))
+           (skip-chars-forward " \t\r\n")
+           (while (not (eobp))
+             (let ((message (read (current-buffer))))
+               (unless (and (listp message)
+                            (stringp (plist-get message :path)))
+                 (error "Unexpected mu message record"))
+               (push (tessera-x-mu4e--item message) items))
+             (skip-chars-forward " \t\r\n")))
+         (setq items (nreverse items))
+         (when anchor
+           (setq items
+                 (tessera-x--dedup-items
+                  (append (tessera-x-context-items context) items)
+                  (lambda (item)
+                    (or (tessera-x-item-message-id item)
+                        (plist-get (tessera-x-item-data item) :path)
+                        (tessera-x-item-id item)))))
+           (setq items
+                 (tessera-x-subthread
+                  items
+                  (cl-find (tessera-x-item-message-id anchor)
+                           items :test #'equal
+                           :key #'tessera-x-item-message-id))))
+         (tessera-x--finish-threaded-context
+          context items #'tessera-x-mu4e--read-body))))))
 
 (defun tessera-x-mu4e--query (context query &optional anchor)
   "Query the local index for CONTEXT using QUERY.
 With ANCHOR, include related messages and keep descendants."
-  (condition-case err
-      (let (output errors process owned)
-        (unwind-protect
-            (let ((command
-                   (append
-                    (list mu4e-mu-binary "find" "--format=sexp"
-                          "--skip-dups" "--sortfield=date")
-                    (when mu4e-mu-home
-                      (list (concat
-                             "--muhome="
-                             (expand-file-name mu4e-mu-home))))
-                    (when anchor (list "--include-related"))
-                    (list query))))
-              ;; Record resources before allowing a pending quit.
-              (let ((inhibit-quit t))
-                (setq output
-                      (generate-new-buffer " *Tessera mu output*" t)
-                      errors
-                      (generate-new-buffer " *Tessera mu errors*" t)
-                      process
-                      (make-process :name "tessera-mu-context"
-                                    :command command
-                                    :buffer output
-                                    :stderr errors
-                                    :noquery t
-                                    :coding 'utf-8-unix
-                                    :connection-type 'pipe
-                                    :sentinel #'ignore))
-                (push (apply-partially #'tessera-x-mu4e--cancel-query
-                                       process output errors)
-                      (tessera-x-context-cleanup context))
-                (setq owned t))
-              (process-put process 'context context)
-              (process-put process 'anchor anchor)
-              (process-put process 'errors errors)
-              (set-process-sentinel
-               process #'tessera-x-mu4e--query-done)
-              (tessera-x-mu4e--query-done process ""))
-          (unless owned
-            (tessera-x-mu4e--cancel-query process output errors))))
-    (quit
-     (when (tessera-x-context-pending-p context)
-       (with-current-buffer (tessera-x-context-source context)
-         (tessera-x-cancel-context)))
-     (signal (car err) (cdr err)))
-    (error
-     (tessera-x-context-fail context (error-message-string err))))
+  (tessera-x--run-context
+   context
+   (lambda ()
+     (let (output errors process owned)
+       (unwind-protect
+           (let ((command
+                  (append
+                   (list mu4e-mu-binary "find" "--format=sexp"
+                         "--skip-dups" "--sortfield=date")
+                   (when mu4e-mu-home
+                     (list (concat
+                            "--muhome="
+                            (expand-file-name mu4e-mu-home))))
+                   (when anchor (list "--include-related"))
+                   (list query))))
+             ;; Record resources before allowing a pending quit.
+             (let ((inhibit-quit t))
+               (setq output
+                     (generate-new-buffer " *Tessera mu output*" t)
+                     errors
+                     (generate-new-buffer " *Tessera mu errors*" t)
+                     process
+                     (make-process
+                      :name "tessera-mu-context"
+                      :command command
+                      :buffer output
+                      :stderr errors
+                      :noquery t
+                      :coding 'utf-8-unix
+                      :connection-type 'pipe
+                      :sentinel
+                      (lambda (proc _event)
+                        (tessera-x-mu4e--query-done
+                         proc context anchor errors))))
+               (when-let* ((stderr (get-buffer-process errors)))
+                 (set-process-sentinel stderr #'ignore)
+                 (set-process-coding-system
+                  stderr 'utf-8-unix 'utf-8-unix))
+               (push (apply-partially #'tessera-x-mu4e--cancel-query
+                                      process output errors)
+                     (tessera-x-context-cleanup context))
+               (setq owned t)))
+         (unless owned
+           (tessera-x-mu4e--cancel-query process output errors))))))
   context)
 
 ;;;; Context commands
@@ -345,30 +326,29 @@ the current search filter.  This does not fetch mail from a server."
   (require 'mu4e-headers)
   (require 'tessera-mu4e-headers)
   (let* ((items (tessera-x-mu4e--items))
-         (id (plist-get (mu4e-message-at-point) :docid))
-         (anchor (cl-find id items :key #'tessera-x-item-id))
+         (id (plist-get (mu4e-message-at-point t) :docid))
+         (anchor
+          (and id (cl-find id items :key #'tessera-x-item-id)))
          (expanded (or local-index
                        (eq tessera-x-mu4e-subthread-scope
-                           'local-index))))
+                           'local-index)))
+         (message-id
+          (and anchor (tessera-x-item-message-id anchor))))
     (unless anchor (user-error "No current mu4e message"))
-    (let ((context
-           (tessera-x-context-start
-            'mu4e (if expanded
-                      "Subthread; local index, possibly incomplete"
-                    "Subthread; current results, including folds")
-            nil)))
+    (when (and expanded (not message-id))
+      (user-error "Current message has no Message-ID"))
+    (let* ((subthread (tessera-x-subthread items anchor))
+           (context
+            (tessera-x-context-start
+             'mu4e (if expanded
+                       "Subthread; local index, possibly incomplete"
+                     "Subthread; current results, including folds")
+             subthread)))
       (if expanded
-          (let ((message-id (tessera-x-item-message-id anchor)))
-            (unless message-id
-              (tessera-x-context-fail context "Missing Message-ID")
-              (user-error "Current message has no Message-ID"))
-            (setf (tessera-x-context-items context)
-                  (tessera-x-subthread items anchor))
-            (tessera-x-mu4e--query
-             context (concat "msgid:" (prin1-to-string message-id))
-             anchor))
-        (tessera-x-mu4e--finish-context
-         context (tessera-x-subthread items anchor)))
+          (tessera-x-mu4e--query
+           context (concat "msgid:" (prin1-to-string message-id))
+           anchor)
+        (tessera-x-mu4e--finish-context context subthread))
       context)))
 
 ;;;###autoload

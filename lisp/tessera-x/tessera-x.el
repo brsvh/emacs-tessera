@@ -5,7 +5,7 @@
 ;; Author: Bingshan Chang <chang@bingshan.org>
 ;; Maintainer: Bingshan Chang <chang@bingshan.org>
 ;; Version: 0.1.1
-;; Package-Requires: ((emacs "30.1") (tessera "0.1.0"))
+;; Package-Requires: ((emacs "30.1") (tessera "0.1.1"))
 ;; Keywords: convenience, mail, news
 ;; URL: https://github.com/brsvh/emacs-tessera
 
@@ -37,6 +37,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'mail-parse)
+(require 'mm-util)
 (require 'mm-decode)
 (require 'mm-archive)
 (require 'shr)
@@ -100,16 +101,44 @@ In a context buffer, this is the snapshot displayed there.")
 (defvar tessera-x--mime-buffers nil
   "Buffers allocated during the dynamically bound MIME extraction.")
 
+(defvar tessera-x--attachment-property
+  (make-symbol "tessera-x--attachment")
+  "Internal text property marking multipart MIME attachments.")
+
+(defvar tessera-x--safe-transfer-encodings
+  '(nil 7bit 8bit binary quoted-printable base64)
+  "Standard RFC 2045 transfer encodings accepted for MIME decoding.")
+
 (defun tessera-x-html-text (html)
   "Render HTML as plain text without fetching images or styles."
   (with-temp-buffer
     (insert html)
     (let ((shr-inhibit-images t)
           (shr-use-fonts nil)
+          (shr-use-colors nil)
+          (shr-use-xwidgets-for-media nil)
+          (shr-external-rendering-functions nil)
           (shr-width 80))
       (shr-render-region (point-min) (point-max)))
     (string-trim (buffer-substring-no-properties
                   (point-min) (point-max)))))
+
+(defun tessera-x--charset-coding (charset)
+  "Return a coding system for CHARSET name, or nil if unknown."
+  (when-let* ((name (and (stringp charset) (string-trim charset)))
+              ((not (string-empty-p name))))
+    (mm-charset-to-coding-system name nil nil t)))
+
+(defun tessera-x--decode-text (body type &optional coding)
+  "Decode raw BODY of media TYPE using CODING and return plain text.
+Return nil when the rendered text is empty."
+  (let* ((decoded (if (multibyte-string-p body)
+                      body
+                    (decode-coding-string body (or coding 'utf-8))))
+         (text (if (equal type "text/plain")
+                   (string-trim decoded)
+                 (tessera-x-html-text decoded))))
+    (unless (string-empty-p text) text)))
 
 (defun tessera-x--mime-attachment (handle)
   "Return attachment metadata for a single-part MIME HANDLE.
@@ -118,8 +147,9 @@ Treat unknown disposition types as attachments, per RFC 2183."
         (disposition (car (mm-handle-disposition handle))))
     (when (and (not (equal disposition "inline"))
                (or disposition filename))
-      (format "%s (%s)" (or filename "unnamed attachment")
-              (mm-handle-media-type handle)))))
+      (substring-no-properties
+       (format "%s (%s)" (or filename "unnamed attachment")
+               (mm-handle-media-type handle))))))
 
 (defun tessera-x--copy-mime-buffer (function)
   "Call FUNCTION, recording buffers before it can fail or quit."
@@ -132,33 +162,29 @@ Treat unknown disposition types as attachments, per RFC 2183."
                    (car tessera-x--mime-buffers)))))
       (funcall function))))
 
-(defun tessera-x--dissect-message (function &rest arguments)
-  "Call MIME dissection FUNCTION with ARGUMENTS, retaining metadata.
+(defun tessera-x--dissect-multipart (function ctl from)
+  "Call multipart dissection FUNCTION for CTL and FROM.
 Native multipart handles discard their container headers.  Capture
-attachment declarations before dissection removes those headers."
-  (let (attachment)
-    (save-excursion
-      (save-restriction
-        (mail-narrow-to-head)
-        (let* ((value (mail-fetch-field "Content-Type"))
-               (type (and value
-                          (mail-header-parse-content-type value)))
-               (disposition (mail-fetch-field "Content-Disposition")))
-          (when (and type
-                     (string-prefix-p "multipart/" (car type)))
-            (setq attachment
-                  (tessera-x--mime-attachment
-                   (mm-make-handle
-                    nil type nil nil
-                    (and disposition
-                         (mail-header-parse-content-disposition
-                          disposition)))))))))
-    (let ((handle (apply function arguments)))
-      (when (and attachment (stringp (car handle)))
-        (put-text-property 0 (length (car handle))
-                           'tessera-x--attachment attachment
-                           (car handle)))
-      handle)))
+attachment declarations before dissection removes those headers and
+skip dissecting attached or encrypted containers."
+  (let* ((disposition
+          (save-excursion
+            (save-restriction
+              (mail-narrow-to-head)
+              (when-let* ((value (mail-fetch-field
+                                  "Content-Disposition")))
+                (mail-header-parse-content-disposition value)))))
+         (attachment
+          (tessera-x--mime-attachment
+           (mm-make-handle nil ctl nil nil disposition))))
+    (cond
+     (attachment
+      (put-text-property 0 (length (car ctl))
+                         tessera-x--attachment-property attachment
+                         (car ctl))
+      nil)
+     ((equal (car ctl) "multipart/encrypted") nil)
+     (t (funcall function ctl from)))))
 
 (defun tessera-x--mime-alternative (parts)
   "Extract one readable body and attachment metadata from PARTS.
@@ -185,8 +211,9 @@ order.  Retain attachment metadata from the parts tried."
   "Extract (BODY . ATTACHMENTS) from MIME HANDLE without actions."
   (let ((type (mm-handle-media-type handle))
         (attachment (if (stringp (car handle))
-                        (get-text-property 0 'tessera-x--attachment
-                                           (car handle))
+                        (get-text-property
+                         0 tessera-x--attachment-property
+                         (car handle))
                       (tessera-x--mime-attachment handle))))
     (cond
      (attachment (cons nil (list attachment)))
@@ -195,23 +222,32 @@ order.  Retain attachment metadata from the parts tried."
      ((stringp (car handle))
       (if (equal type "multipart/alternative")
           (tessera-x--mime-alternative (cdr handle))
-        (let ((results (mapcar #'tessera-x--mime-part (cdr handle))))
-          (cons (string-join (delq nil (mapcar #'car results)) "\n\n")
+        (let* ((results (mapcar #'tessera-x--mime-part (cdr handle)))
+               (bodies (delq nil (mapcar #'car results))))
+          (cons (and bodies (string-join bodies "\n\n"))
                 (cl-mapcan #'cdr results)))))
      ((member type '("text/plain" "text/html"))
       (let* ((charset (mail-content-type-get
                        (mm-handle-type handle) 'charset))
-             (text (mm-get-part handle))
-             (coding (and charset
-                          (mm-charset-to-coding-system charset))))
-        (unless (multibyte-string-p text)
-          (setq text (decode-coding-string text (or coding 'utf-8))))
-        (cons (if (equal type "text/html")
-                  (tessera-x-html-text text)
-                (string-trim text)) nil)))
+             (safe-handle
+              (if (memq (mm-handle-encoding handle)
+                        tessera-x--safe-transfer-encodings)
+                  handle
+                ;; Avoid `mm-decode-content-transfer-encoding'
+                ;; dispatching untrusted CTE symbols as functions.
+                (mm-make-handle
+                 (mm-handle-buffer handle) (mm-handle-type handle)
+                 nil (mm-handle-undisplayer handle)
+                 (mm-handle-disposition handle)
+                 (mm-handle-description handle)
+                 (mm-handle-cache handle) (mm-handle-id handle))))
+             (text (mm-get-part safe-handle))
+             (coding (tessera-x--charset-coding charset)))
+        (cons (tessera-x--decode-text text type coding) nil)))
      (t
       (let ((name (or (mm-handle-filename handle) "MIME part")))
-        (cons nil (list (format "%s (%s)" name type))))))))
+        (cons nil (list (substring-no-properties
+                         (format "%s (%s)" name type)))))))))
 
 (defun tessera-x-read-message (item reader)
   "Read raw mail into ITEM using READER in a temporary buffer.
@@ -227,31 +263,35 @@ On failure retain metadata and record an explicit content note."
         (while (search-forward "\r\n" nil t)
           (replace-match "\n" t t))
         (goto-char (point-min))
-        (save-restriction
-          (mail-narrow-to-head)
-          (dolist (field '("From" "To" "Cc" "Keywords" "X-GM-LABELS"))
-            (when-let* ((value (mail-fetch-field field)))
-              (setf (alist-get field (tessera-x-item-metadata item)
-                               nil nil #'equal)
-                    ;; RFC 6532 permits UTF-8 outside encoded words.
-                    (let ((mail-parse-charset 'utf-8))
-                      (mail-decode-encoded-word-string value))))))
-        (let* ((mm-verify-option 'never)
+        ;; RFC 6532 permits UTF-8 outside encoded words.
+        (let* ((mail-parse-charset 'utf-8)
+               (mm-verify-option 'never)
                (mm-decrypt-option 'never)
                (mm-archive-decoders nil)
                (mm-content-id-alist nil)
                (tessera-x--mime-buffers nil)
-               (dissect (symbol-function 'mm-dissect-buffer))
+               (dissect (symbol-function 'mm-dissect-multipart))
                (copy (symbol-function 'mm-copy-to-buffer))
                handle)
+          (save-restriction
+            (mail-narrow-to-head)
+            (dolist (field '("From" "To" "Cc" "Keywords"
+                             "X-GM-LABELS"))
+              (when-let* ((value (mail-fetch-field field)))
+                (setf (alist-get field (tessera-x-item-metadata item)
+                                 nil nil #'equal)
+                      (mail-decode-encoded-word-string value)))))
           (unwind-protect
               (progn
-                (cl-letf (((symbol-function 'mm-dissect-buffer)
+                (cl-letf (((symbol-function 'mm-dissect-multipart)
                            (apply-partially
-                            #'tessera-x--dissect-message dissect))
+                            #'tessera-x--dissect-multipart dissect))
                           ((symbol-function 'mm-copy-to-buffer)
                            (apply-partially
-                            #'tessera-x--copy-mime-buffer copy)))
+                            #'tessera-x--copy-mime-buffer copy))
+                          ((symbol-function
+                            'mm-possibly-verify-or-decrypt)
+                           (lambda (parts &rest _) parts)))
                   (setq handle (mm-dissect-buffer t)))
                 (pcase-let ((`(,body . ,attachments)
                              (tessera-x--mime-part handle)))
@@ -263,7 +303,6 @@ On failure retain metadata and record an explicit content note."
                   (when (string-empty-p (or body ""))
                     (setf (tessera-x-item-note item)
                           "No extractable text body"))))
-            (tessera-x--cleanup-call #'mm-destroy-parts handle)
             (dolist (buffer tessera-x--mime-buffers)
               (when (buffer-live-p buffer)
                 (tessera-x--cleanup-call #'kill-buffer buffer))))))
@@ -334,12 +373,34 @@ Neither display indentation nor folding determines membership."
             (push (tessera-x--identity child) queue)))))
     (cl-remove-if-not (lambda (item) (gethash item selected)) items)))
 
+(defun tessera-x--group-by (items key-fn)
+  "Group ITEMS by KEY-FN, preserving first-seen group and item order.
+Return a list of non-empty item lists."
+  (let ((groups (make-hash-table :test #'equal))
+        order)
+    (dolist (item items)
+      (let ((key (funcall key-fn item)))
+        (unless (gethash key groups)
+          (push key order))
+        (push item (gethash key groups))))
+    (mapcar (lambda (key) (nreverse (gethash key groups)))
+            (nreverse order))))
+
+(defun tessera-x--dedup-items (items key-fn)
+  "Return ITEMS deduplicated by `equal' KEY-FN, preserving order."
+  (let ((seen (make-hash-table :test #'equal))
+        result)
+    (dolist (item items)
+      (let ((key (funcall key-fn item)))
+        (unless (gethash key seen)
+          (puthash key t seen)
+          (push item result))))
+    (nreverse result)))
+
 (defun tessera-x-group-threads (items)
   "Group ITEMS by connected references, retaining their order.
 Equal subjects alone never merge unrelated conversations."
-  (let ((parents (make-hash-table :test #'equal))
-        (groups (make-hash-table :test #'equal))
-        order)
+  (let ((parents (make-hash-table :test #'equal)))
     (cl-labels
         ((root (id)
            (let ((path nil) (next nil))
@@ -355,28 +416,25 @@ Equal subjects alone never merge unrelated conversations."
             (let ((other (root ref)))
               (unless (equal base other)
                 (puthash other base parents))))))
-      (dolist (item items)
-        (let* ((key (root (tessera-x--identity item)))
-               (group (gethash key groups)))
-          (unless group (push key order))
-          (push item (gethash key groups))))
       (cl-mapcan
-       (lambda (key)
-         (let ((group (nreverse (gethash key groups))))
+       (lambda (group)
+         (let ((subject (tessera-x-item-subject (car group))))
            (dolist (item group)
-             (setf (tessera-x-item-group item)
-                   (tessera-x-item-subject (car group))))
+             (setf (tessera-x-item-group item) subject))
            group))
-       (nreverse order)))))
+       (tessera-x--group-by
+        items (lambda (item) (root (tessera-x--identity item))))))))
 
 ;;;; Local date boundaries
 
 (defun tessera-x-today-bounds ()
   "Return local midnight and next midnight as a pair of Emacs times."
-  (let ((time (decode-time)))
-    (cons (encode-time 0 0 0 (nth 3 time) (nth 4 time) (nth 5 time))
-          (encode-time 0 0 0 (1+ (nth 3 time))
-                       (nth 4 time) (nth 5 time)))))
+  (let* ((time (decode-time))
+         (day (decoded-time-day time))
+         (month (decoded-time-month time))
+         (year (decoded-time-year time)))
+    (cons (encode-time (list 0 0 0 day month year))
+          (encode-time (list 0 0 0 (1+ day) month year)))))
 
 ;;;; Context request ownership
 
@@ -389,12 +447,26 @@ Report errors and quits so remaining resources can still be released."
      (message "Tessera cleanup: %s" (error-message-string err))
      nil)))
 
+(defun tessera-x--cleanup-process (process)
+  "Stop PROCESS without firing its sentinel or filter."
+  (tessera-x--cleanup-call #'set-process-sentinel process #'ignore)
+  (tessera-x--cleanup-call #'set-process-filter process #'ignore)
+  (tessera-x--cleanup-call #'delete-process process))
+
+(defun tessera-x--kill-buffer (buffer)
+  "Stop BUFFER's process without callbacks and kill BUFFER."
+  (when (buffer-live-p buffer)
+    (when-let* ((process (get-buffer-process buffer)))
+      (tessera-x--cleanup-process process))
+    (tessera-x--cleanup-call #'kill-buffer buffer)))
+
 (defun tessera-x--context-cleanup (context)
   "Release outstanding resources belonging to CONTEXT."
   (let ((functions (tessera-x-context-cleanup context)))
     (setf (tessera-x-context-cleanup context) nil)
-    (dolist (function functions)
-      (tessera-x--cleanup-call function))))
+    (save-current-buffer
+      (dolist (function functions)
+        (tessera-x--cleanup-call function)))))
 
 (defun tessera-x-context-pending-p (context)
   "Return non-nil if CONTEXT is still its live source's request."
@@ -428,12 +500,19 @@ Signal a `user-error' if cleanup cancels or supersedes this request."
               #'tessera-x-cancel-context nil t)
     (when previous
       (setf (tessera-x-context-state previous) 'cancelled)
-      (save-current-buffer
-        (tessera-x--context-cleanup previous)))
+      (tessera-x--context-cleanup previous))
     (unless (tessera-x-context-pending-p context)
       (user-error
        "Context request cancelled or superseded at startup"))
     context))
+
+(defun tessera-x-context-cancel (context)
+  "Cancel CONTEXT if it is still its source buffer's pending request."
+  (when (tessera-x-context-pending-p context)
+    (with-current-buffer (tessera-x-context-source context)
+      (setq tessera-x--pending-context nil))
+    (setf (tessera-x-context-state context) 'cancelled)
+    (tessera-x--context-cleanup context)))
 
 (defun tessera-x-context-fail (context error-data)
   "Fail CONTEXT with ERROR-DATA without replacing a ready snapshot."
@@ -444,6 +523,26 @@ Signal a `user-error' if cleanup cancels or supersedes this request."
       (setq tessera-x--pending-context nil))
     (tessera-x--context-cleanup context)
     (message "Tessera context: %s" error-data)))
+
+(defun tessera-x--run-context (context function)
+  "Run FUNCTION for pending CONTEXT, failing or cancelling on exit.
+Cancel CONTEXT and re-signal on quit; fail CONTEXT on error."
+  (condition-case err
+      (funcall function)
+    (quit
+     (tessera-x-context-cancel context)
+     (signal (car err) (cdr err)))
+    (error
+     (tessera-x-context-fail context (error-message-string err)))))
+
+(defun tessera-x--finish-threaded-context (context items body-reader)
+  "Read ITEMS via BODY-READER, group threads, and publish CONTEXT."
+  (when (tessera-x-context-pending-p context)
+    (dolist (item items)
+      (funcall body-reader item))
+    (setf (tessera-x-context-items context)
+          (tessera-x-group-threads items))
+    (tessera-x-context-finish context)))
 
 ;;;; Snapshot rendering and publication
 
@@ -471,13 +570,15 @@ Signal a `user-error' if cleanup cancels or supersedes this request."
               (tessera-x-item-message-id item))))
    (when (tessera-x-item-references item)
      (format "References: %s\n"
-             (string-join (tessera-x-item-references item) " ")))
+             (tessera-x--context-field
+              (string-join (tessera-x-item-references item) " "))))
    (when (tessera-x-item-parent item)
      (format "Native parent: %s\n"
              (tessera-x--context-field (tessera-x-item-parent item))))
    (mapconcat
     (lambda (field)
-      (format "%s: %s\n" (car field)
+      (format "%s: %s\n"
+              (tessera-x--context-field (car field))
               (tessera-x--context-field (cdr field))))
     (tessera-x-item-metadata item) "")
    (when (tessera-x-item-note item)
@@ -562,10 +663,7 @@ Hook functions remain responsible for their own window changes."
                       (error "Context result buffer was killed"))))
               ((error quit)
                (if (eq (car err) 'quit)
-                   (when (tessera-x-context-pending-p context)
-                     (with-current-buffer
-                         (tessera-x-context-source context)
-                       (tessera-x-cancel-context)))
+                   (tessera-x-context-cancel context)
                  (tessera-x-context-fail
                   context (error-message-string err)))
                (signal (car err) (cdr err))))
@@ -584,7 +682,7 @@ Hook functions remain responsible for their own window changes."
                     (error
                      (message "Tessera context hook: %s"
                               (error-message-string err))))))))
-        (unless published
+        (when (and (not published) (buffer-live-p buffer))
           (tessera-x--cleanup-call #'kill-buffer buffer)))))
   context)
 
@@ -594,10 +692,8 @@ Hook functions remain responsible for their own window changes."
 (defun tessera-x-cancel-context ()
   "Cancel this source buffer's pending context, retaining snapshots."
   (interactive)
-  (when-let* ((context tessera-x--pending-context))
-    (setq tessera-x--pending-context nil)
-    (setf (tessera-x-context-state context) 'cancelled)
-    (tessera-x--context-cleanup context)))
+  (when tessera-x--pending-context
+    (tessera-x-context-cancel tessera-x--pending-context)))
 
 ;;;###autoload
 (defun tessera-x-show-context ()

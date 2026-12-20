@@ -3,9 +3,9 @@
 ;;; Commentary:
 
 ;; Run in batch Emacs with the Tessera X and core package directories.
-;; Ignore site packages even when Emacs adds them to `load-path'.
-;; Allow the core library while rejecting clients and display adapters
-;; during loading, including built-in Gnus clients.
+;; Restrict `load-path' to Emacs's built-in Lisp tree and the isolated
+;; package copy.  Allow the core library while rejecting clients and
+;; display adapters during loading, including built-in Gnus clients.
 
 ;;; Code:
 
@@ -31,29 +31,49 @@
                     tessera-x-elfeed))
        (load-path
         (cons directory
-              (cl-remove-if
+              (cl-remove-if-not
                (lambda (path)
-                 (and path (string-match-p "/site-lisp/" path)))
+                 (and path (file-in-directory-p path lisp-directory)))
                load-path)))
+       (load-prefer-newer
+        (let ((value (getenv "TESSERA_TEST_PREFER_NEWER")))
+          (if value
+              (not (member value '("" "0" "nil")))
+            load-prefer-newer)))
        (native-comp-jit-compilation nil)
        (load-no-native t))
   (unwind-protect
       (progn
         (dolist (library libraries)
-          (let ((file (concat (symbol-name library) ".el")))
-            (copy-file (expand-file-name
-                        file (if (eq library 'tessera) core source))
-                       (expand-file-name file directory))))
+          (let* ((base (symbol-name library))
+                 (origin (if (eq library 'tessera) core source))
+                 (el (concat base ".el"))
+                 (elc (concat base ".elc"))
+                 (elc-source (expand-file-name elc origin)))
+            (copy-file (expand-file-name el origin)
+                       (expand-file-name el directory)
+                       nil t)
+            (when (file-readable-p elc-source)
+              (copy-file elc-source
+                         (expand-file-name elc directory)
+                         nil t))))
         (dolist (library '(mu4e elfeed))
           (cl-assert (not (locate-library (symbol-name library)))))
         (advice-add 'require :before
                     #'tessera-x-isolation--check-require)
         (dolist (library libraries)
-          (let ((file (expand-file-name
-                       (concat (symbol-name library) ".el")
-                       directory)))
+          (let* ((base (symbol-name library))
+                 (el (expand-file-name (concat base ".el") directory))
+                 (elc (expand-file-name
+                       (concat base ".elc") directory))
+                 (expected (if (and (file-readable-p elc)
+                                    (not (and load-prefer-newer
+                                              (file-newer-than-file-p
+                                               el elc))))
+                               elc
+                             el)))
             (require library)
-            (cl-assert (assoc file load-history))))
+            (cl-assert (assoc expected load-history))))
         (cl-assert (featurep 'tessera))
         (dolist (feature features)
           (tessera-x-isolation--check-require feature))

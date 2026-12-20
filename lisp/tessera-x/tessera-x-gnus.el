@@ -30,11 +30,12 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'tessera-x)
-(require 'seq)
 
 (defvar gnus-agent)
 (defvar gnus-agent-cache)
+(defvar gnus-agent-file-coding-system)
 (defvar gnus-command-method)
 (defvar gnus-newsgroup-data)
 (defvar gnus-newsgroup-name)
@@ -42,8 +43,9 @@
 (defvar gnus-newsgroup-undownloaded)
 (defvar gnus-show-threads)
 (defvar gnus-summary-buffer)
+(defvar gnus-summary-display-arrow)
 (defvar gnus-topic-alist)
-(defvar gnus-topic-topology)
+(defvar nnheader-fake-message-id)
 
 (declare-function gnus-agent-article-name
                   "gnus-agent" (article group))
@@ -54,8 +56,12 @@
                   "gnus-agent" (article group))
 (declare-function gnus-data-header "gnus-sum" (data))
 (declare-function gnus-data-level "gnus-sum" (data))
+(declare-function gnus-data-number "gnus-sum" (data))
+(declare-function gnus-data-pos "gnus-sum" (data))
 (declare-function gnus-find-method-for-group
                   "gnus" (group &optional info))
+(declare-function gnus-group-group-name "gnus-group" ())
+(declare-function gnus-group-topic-name "gnus-topic" ())
 (declare-function gnus-sorted-ndifference "gnus-range" (list1 list2))
 (declare-function gnus-summary-article-number "gnus-sum" ())
 (declare-function gnus-summary-goto-subject
@@ -63,12 +69,16 @@
 (declare-function gnus-summary-update-download-mark
                   "gnus-sum" (article))
 (declare-function gnus-summary-work-articles "gnus-sum" (n))
+(declare-function gnus-topic-find-topology
+                  "gnus-topic"
+                  (topic &optional topology level remove))
 (declare-function mail-header-date "nnheader" (header))
 (declare-function mail-header-from "nnheader" (header))
 (declare-function mail-header-message-id "nnheader" (header))
 (declare-function mail-header-number "nnheader" (header))
 (declare-function mail-header-references "nnheader" (header))
 (declare-function mail-header-subject "nnheader" (header))
+(declare-function nnheader-fake-message-id-p "nnheader" (id))
 (declare-function nnheader-parse-nov "nnheader" (&optional number))
 
 (declare-function tessera-gnus-summary-header-field
@@ -100,6 +110,12 @@ current group's Agent overview, which can itself be incomplete."
 
 ;;;; Article metadata and selection
 
+(defun tessera-x-gnus--message-id (header)
+  "Return HEADER's normalized real Message-ID, or nil."
+  (let ((id (mail-header-message-id header)))
+    (unless (and (stringp id) (nnheader-fake-message-id-p id))
+      (car (tessera-x-message-ids id)))))
+
 (cl-defun tessera-x-gnus--item
     (header group &optional
             (date (ignore-errors
@@ -108,8 +124,7 @@ current group's Agent overview, which can itself be incomplete."
 Reuse an already parsed DATE when supplied, including nil."
   (make-tessera-x-item
    :id (cons group (mail-header-number header))
-   :message-id (car (tessera-x-message-ids
-                     (mail-header-message-id header)))
+   :message-id (tessera-x-gnus--message-id header)
    :references (tessera-x-message-ids (mail-header-references header))
    :subject (mail-header-subject header)
    :date date
@@ -138,22 +153,54 @@ Reuse an already parsed DATE when supplied, including nil."
          (wanted (make-hash-table))
          stack items)
     (dolist (number numbers) (puthash number t wanted))
-    (dolist (data gnus-newsgroup-data)
-      (let ((header (gnus-data-header data)))
-        (when (vectorp header)
-          (let ((number (mail-header-number header)))
-            (setq stack
-                  (tessera-x-native-parent-stack
-                   (or (car (tessera-x-message-ids
-                             (mail-header-message-id header)))
-                       (cons gnus-newsgroup-name number))
-                   (if gnus-show-threads (gnus-data-level data) 0)
-                   stack))
-            (when (or (not selected) (gethash number wanted))
-              (let ((item (tessera-x-gnus--item
-                           header gnus-newsgroup-name)))
-                (setf (tessera-x-item-parent item) (cdadr stack))
-                (push item items)))))))
+    (save-restriction
+      (widen)
+      (let ((prev-pos (point-min)))
+        (dolist (data gnus-newsgroup-data)
+          (let ((header (gnus-data-header data)))
+            (when (vectorp header)
+              (let* ((number (mail-header-number header))
+                     (data-number (gnus-data-number data))
+                     (real (and (integerp number) (> number 0)
+                                (integerp data-number)
+                                (> data-number 0)))
+                     (level (if gnus-show-threads
+                                (or (gnus-data-level data) 0)
+                              0))
+                     (message-id (tessera-x-gnus--message-id header))
+                     (raw-pos (gnus-data-pos data))
+                     (pos (and (integerp raw-pos)
+                               (<= (point-min) raw-pos (point-max))
+                               raw-pos)))
+                (when (and pos (< prev-pos pos))
+                  (when (and gnus-show-threads
+                             (text-property-not-all
+                              prev-pos pos 'gnus-intangible nil))
+                    (setq stack nil))
+                  (setq prev-pos pos))
+                (if real
+                    (progn
+                      (setq stack
+                            (tessera-x-native-parent-stack
+                             (or message-id
+                                 (cons gnus-newsgroup-name number))
+                             level stack))
+                      (when (or (not selected)
+                                (gethash number wanted))
+                        (let ((item (tessera-x-gnus--item
+                                     header gnus-newsgroup-name)))
+                          (setf (tessera-x-item-parent item)
+                                (cdadr stack))
+                          (push item items))))
+                  ;; Omit synthetic headers without losing ancestry
+                  ;; across sparse placeholders.
+                  (while (and stack (>= (caar stack) level))
+                    (pop stack))
+                  (when (and gnus-show-threads
+                             (null stack)
+                             message-id)
+                    (setq stack
+                          (list (cons level message-id)))))))))))
     (nreverse items)))
 
 (defun tessera-x-gnus--overview (groups &optional bounds)
@@ -165,25 +212,36 @@ BOUNDS is a pair of Emacs times.  No articles or headers are fetched."
         (let ((file (tessera-x-gnus--agent-file group ".overview")))
           (when (file-readable-p file)
             (with-temp-buffer
-              (insert-file-contents file)
+              (let ((coding-system-for-read
+                     gnus-agent-file-coding-system))
+                (insert-file-contents file))
               (goto-char (point-min))
-              (while (not (eobp))
-                (let* ((header (save-excursion
-                                 (nnheader-parse-nov)))
-                       (date (ignore-errors
-                               (date-to-time
-                                (mail-header-date header)))))
-                  (when (and (> (mail-header-number header) 0)
-                             (or (not bounds)
-                                 (and date
-                                      (not (time-less-p
-                                            date (car bounds)))
-                                      (time-less-p
-                                       date (cdr bounds)))))
-                    (push (tessera-x-gnus--item header group date)
-                          items)))
-                (forward-line 1)))))))
-    (sort items
+              (let ((gnus-newsgroup-name group)
+                    (nnheader-fake-message-id
+                     (bound-and-true-p nnheader-fake-message-id)))
+                (while (not (eobp))
+                  (when-let* (((looking-at-p "[0-9]+\t"))
+                              (header
+                               (save-restriction
+                                 (narrow-to-region (point) (pos-eol))
+                                 (ignore-errors
+                                   (save-excursion
+                                     (nnheader-parse-nov))))))
+                    (let ((number (mail-header-number header))
+                          (date (ignore-errors
+                                  (date-to-time
+                                   (mail-header-date header)))))
+                      (when (and (integerp number) (> number 0)
+                                 (or (not bounds)
+                                     (and date
+                                          (not (time-less-p
+                                                date (car bounds)))
+                                          (time-less-p
+                                           date (cdr bounds)))))
+                        (push (tessera-x-gnus--item header group date)
+                              items))))
+                  (forward-line 1))))))))
+    (sort (nreverse items)
           (lambda (left right)
             (time-less-p (or (tessera-x-item-date left) 0)
                          (or (tessera-x-item-date right) 0))))))
@@ -191,17 +249,13 @@ BOUNDS is a pair of Emacs times.  No articles or headers are fetched."
 (defun tessera-x-gnus--topic-groups (topic)
   "Return groups in TOPIC and its descendants."
   (cl-labels
-      ((find-node (node)
-         (if (equal topic (caar node)) node
-           (cl-some #'find-node (cdr node))))
-       (groups (node)
+      ((groups (node)
          (append (copy-sequence
                   (cdr (assoc (caar node) gnus-topic-alist)))
                  (cl-mapcan #'groups (cdr node)))))
-    (let ((node (and gnus-topic-topology
-                     (find-node gnus-topic-topology))))
-      (if node (groups node)
-        (copy-sequence (cdr (assoc topic gnus-topic-alist)))))))
+    (if-let* ((node (cdr (gnus-topic-find-topology topic))))
+        (groups node)
+      (copy-sequence (cdr (assoc topic gnus-topic-alist))))))
 
 ;;;; Agent content and download state
 
@@ -218,28 +272,24 @@ BOUNDS is a pair of Emacs times.  No articles or headers are fetched."
     (and (file-readable-p file)
          (> (file-attribute-size (file-attributes file)) 0))))
 
-(defun tessera-x-gnus--refresh-downloads (items)
-  "Refresh native availability marks for newly cached ITEMS."
-  (when (derived-mode-p 'gnus-summary-mode)
-    (let ((numbers
-           (sort
-            (cl-loop for item in items
-                     for id = (tessera-x-item-id item)
-                     when (and (equal (car id) gnus-newsgroup-name)
-                               (tessera-x-gnus--available-p item))
-                     collect (cdr id))
-            #'<)))
+(defun tessera-x-gnus--refresh-downloads (group items)
+  "Refresh native availability marks for cached ITEMS in GROUP."
+  (when (and (derived-mode-p 'gnus-summary-mode)
+             (equal group gnus-newsgroup-name))
+    (when-let* ((numbers
+                 (sort
+                  (cl-loop for item in items
+                           when (tessera-x-gnus--available-p item)
+                           collect (cdr (tessera-x-item-id item)))
+                  #'<)))
       (setq gnus-newsgroup-undownloaded
             (gnus-sorted-ndifference
              gnus-newsgroup-undownloaded numbers))
-      (let ((positions (tessera--entry-save-positions)))
-        (unwind-protect
-            (progn
-              (widen)
-              (dolist (number numbers)
-                (when (gnus-summary-goto-subject number nil t)
-                  (gnus-summary-update-download-mark number))))
-          (tessera--entry-restore-positions positions))))))
+      (widen)
+      (let ((gnus-summary-display-arrow nil))
+        (dolist (number numbers)
+          (when (gnus-summary-goto-subject number nil t)
+            (gnus-summary-update-download-mark number)))))))
 
 (defun tessera-x-gnus--download (items)
   "Download missing ITEMS into their native Agent groups.
@@ -256,17 +306,19 @@ Leave failures as content notes so other bodies remain usable."
                   (gnus-find-method-for-group group)))
              (unless (gnus-agent-method-p gnus-command-method)
                (error "Gnus method is not agentized"))
-             (gnus-agent-fetch-articles
-              group (sort (mapcar
-                           (lambda (item)
-                             (cdr (tessera-x-item-id item)))
-                           group-items) #'<)))
+             (save-window-excursion
+               (save-current-buffer
+                 (gnus-agent-fetch-articles
+                  group (sort (mapcar
+                               (lambda (item)
+                                 (cdr (tessera-x-item-id item)))
+                               group-items) #'<)))))
          (error
           (dolist (item group-items)
             (setf (tessera-x-item-note item)
                   (concat "Agent download: "
                           (error-message-string err))))))
-       (tessera-x-gnus--refresh-downloads group-items))
+       (tessera-x-gnus--refresh-downloads group group-items))
      missing)))
 
 (defun tessera-x-gnus--read-body (item)
@@ -293,27 +345,22 @@ Leave failures as content notes so other bodies remain usable."
 Download missing bodies unless LOCAL-ONLY forbids it."
   (unless gnus-agent (user-error "Gnus Agent is not enabled"))
   (let ((context (tessera-x-context-start 'gnus scope items)))
-    (condition-case err
-        (progn
-          (unless (or local-only
-                      (eq tessera-x-gnus-body-policy 'local-only))
-            (let ((positions (tessera--entry-save-positions)))
-              (unwind-protect
-                  (save-window-excursion
-                    (save-current-buffer
-                      (tessera-x-gnus--download items)))
-                (tessera--entry-restore-positions positions))))
-          (dolist (item items) (tessera-x-gnus--read-body item))
-          (setf (tessera-x-context-items context)
-                (tessera-x-group-threads items))
-          (tessera-x-context-finish context))
-      (quit
-       (when (tessera-x-context-pending-p context)
-         (with-current-buffer (tessera-x-context-source context)
-           (tessera-x-cancel-context)))
-       (signal (car err) (cdr err)))
-      (error (tessera-x-context-fail
-              context (error-message-string err))))
+    (tessera-x--run-context
+     context
+     (lambda ()
+       (unless (or local-only
+                   (eq tessera-x-gnus-body-policy 'local-only))
+         (let ((source (tessera-x-context-source context))
+               (positions (tessera-entry-save-positions)))
+           (unwind-protect
+               (save-window-excursion
+                 (save-current-buffer
+                   (tessera-x-gnus--download items)))
+             (when (buffer-live-p source)
+               (with-current-buffer source
+                 (tessera-entry-restore-positions positions))))))
+       (tessera-x--finish-threaded-context
+        context items #'tessera-x-gnus--read-body)))
     context))
 
 ;;;; Context commands
@@ -343,23 +390,21 @@ overview.  That local index may omit articles absent from the Agent."
   (let* ((items (tessera-x-gnus--items))
          (id (save-excursion (gnus-summary-article-number)))
          (anchor
-          (cl-find (cons gnus-newsgroup-name id) items
-                   :key #'tessera-x-item-id
-                   :test #'equal))
+          (and (integerp id) (> id 0)
+               (cl-find (cons gnus-newsgroup-name id) items
+                        :key #'tessera-x-item-id
+                        :test #'equal)))
          (expanded (or local-index
                        (eq tessera-x-gnus-subthread-scope
                            'local-index))))
     (unless anchor (user-error "No current Gnus article"))
     (when expanded
-      (let ((seen (make-hash-table :test #'equal)) added)
-        (dolist (item items)
-          (puthash (tessera-x-item-id item) t seen))
-        (dolist (item (tessera-x-gnus--overview
-                       (list gnus-newsgroup-name)))
-          (unless (gethash (tessera-x-item-id item) seen)
-            (puthash (tessera-x-item-id item) t seen)
-            (push item added)))
-        (setq items (nconc items (nreverse added)))))
+      (setq items
+            (tessera-x--dedup-items
+             (append items
+                     (tessera-x-gnus--overview
+                      (list gnus-newsgroup-name)))
+             #'tessera-x-item-id)))
     (tessera-x-gnus--build-context
      (tessera-x-subthread items anchor)
      (if expanded
@@ -376,21 +421,18 @@ Never download bodies or overview data in this command."
   (require 'gnus-agent)
   (require 'tessera-gnus-summary)
   (require 'gnus-topic)
-  (let* ((position (line-beginning-position))
-         (groups
-          (cond
-           ((derived-mode-p 'gnus-summary-mode)
-            (list gnus-newsgroup-name))
-           ((derived-mode-p 'gnus-group-mode)
-            (cond
-             ((get-text-property position 'gnus-group)
-              (list (get-text-property position 'gnus-group)))
-             ((get-text-property position 'gnus-topic)
-              (tessera-x-gnus--topic-groups
-               (get-text-property position 'gnus-topic)))
-             (t (user-error
-                 "Point is not on a Gnus group or topic"))))
-           (t (user-error "Run in Gnus Summary or Group")))))
+  (let ((groups
+         (cond
+          ((derived-mode-p 'gnus-summary-mode)
+           (list gnus-newsgroup-name))
+          ((derived-mode-p 'gnus-group-mode)
+           (if-let* ((group (gnus-group-group-name)))
+               (list group)
+             (if-let* ((topic (gnus-group-topic-name)))
+                 (tessera-x-gnus--topic-groups topic)
+               (user-error
+                "Point is not on a Gnus group or topic"))))
+          (t (user-error "Run in Gnus Summary or Group")))))
     (tessera-x-gnus--build-context
      (tessera-x-gnus--overview groups (tessera-x-today-bounds))
      (format "Today; local Agent only; groups: %s"
