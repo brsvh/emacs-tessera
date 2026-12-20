@@ -71,6 +71,7 @@ Documentation License''.
 * Copying::               The GNU Free Documentation License.
 * Concept Index::         Topics covered in this manual.
 * Symbol Index::          Commands, options, faces, and interfaces.
+* Key Index::             Key bindings described in this manual.
 @end menu
 
 @node Introduction
@@ -105,8 +106,8 @@ adapters.  Requiring @code{tessera-gnus}, @code{tessera-mu4e}, or
 options and faces are defined by @code{tessera-gnus-summary},
 @code{tessera-mu4e-headers}, and @code{tessera-elfeed-search},
 respectively.  Load the corresponding view library before configuring
-it.  Requiring these libraries does not enable an adapter; its mode
-activates the view.
+it.  Requiring these libraries does not load the native applications or
+enable an adapter; its mode activates the view.
 
   The @code{tessera-x} package depends on @code{tessera} and provides
 experimental features for all three applications.  Its @samp{x} means
@@ -147,9 +148,10 @@ enable its adapter.  You can enable the adapters independently.
 @section Requirements
 @cindex installation
   Tessera requires Emacs 30.1 or later and Alert 1.2 or later.  Gnus is
-bundled with Emacs.  Install mu4e or Elfeed separately when using those
-adapters.  They are optional native backends, not requirements for
-loading the common engine.
+bundled with Emacs.  Install mu4e 1.14.3 or later separately for the
+mu4e adapter, and Elfeed 4.0.1 or later for the Elfeed adapter.  These
+applications are optional native backends, not requirements for loading
+the common engine.
 
   For a source checkout, put @file{lisp/tessera/} on @code{load-path};
 adding only @file{lisp/} is insufficient.  Replace the path below with
@@ -176,11 +178,13 @@ example:
 @noindent
 Use @code{tessera-mu4e} and @code{tessera-mu4e-mode}, or
 @code{tessera-elfeed} and @code{tessera-elfeed-mode}, in the
-corresponding configuration for another backend.  This does not start
-Gnus, mu4e, or Elfeed, or configure accounts and feeds.
+corresponding configuration for another backend.  Enabling a mode does
+not load or start Gnus, mu4e, or Elfeed, or configure accounts and
+feeds.
 
   The modes apply to existing matching buffers and install hooks for
-future ones.  Each adapter initially selects @code{two-line} locally.
+future ones, deferring native application libraries until a matching
+buffer exists.  Each adapter initially selects @code{two-line} locally.
 Native Gnus or mu4e threading can then select a thread layout instead.
 @xref{Choosing a Layout}.
 
@@ -195,9 +199,9 @@ setting; an inherited setting returns to its default binding.
   Tessera highlights the entry containing point with its own face.  The
 mu4e adapter temporarily disables @code{hl-line-mode} in Headers buffers
 so that native line highlighting does not cover virtual thread headings.
-Disabling the adapter restores the mode's previous state.  Other adapters
-leave @code{hl-line-mode} unchanged.  Message marks and read state are
-retained.
+Disabling the adapter restores the mode's previous state.  Other
+adapters leave @code{hl-line-mode} unchanged.  Message marks and read
+state are retained.
 
 @node Customization Scope
 @section Customization Scope
@@ -217,10 +221,9 @@ native state colors remain effective.
 
   Shared layout options are ordinary user options; a buffer-local
 binding can specialize one view.  Set a local layout after the adapter
-has activated, because activation installs its initial local layout.  An
-already rendered Elfeed buffer needs an update to reflect shared option
-changes; Gnus and mu4e track the appearance settings during their normal
-refresh cycle.  @xref{Refreshing the Display}.
+has activated, because activation installs its initial local layout.
+All three adapters track shared appearance settings during their normal
+update cycles.  @xref{Refreshing the Display}.
 
 @node Entry Layouts
 @chapter Entry Layouts
@@ -270,8 +273,8 @@ nonnegative integers.  The outside gap separates the entry surface from
 the window edge; inner padding belongs inside the surface.
 
 @defopt tessera-safe-gap
-Outside gap on each side of an entry or month heading, initially
-@code{1}.
+Outside gap on each side of an entry, header line, or month heading,
+initially @code{1}.
 @end defopt
 
 @defopt tessera-entry-left-padding
@@ -289,8 +292,9 @@ separates leading slots from text and affects thread indentation.
 
 @defopt tessera-flex-gap-min-width
 Minimum separation between left and right content, initially @code{1}.
-Entries and collapsed month headings share this minimum.  Right content
-is aligned to the window edge within the right padding and outside gap.
+Entries, header lines, and collapsed month headings share this minimum.
+Right content is aligned to the window edge within the right padding and
+outside gap.
 @end defopt
 
 @cindex padding, vertical
@@ -346,10 +350,10 @@ message line, leaving the heading in its ordinary faces.  In an ordinary
 two-line entry, both content lines are highlighted.
 
   Moving the mouse over an element highlights only that element.
-  Decorative gaps, margins, empty slots, alignment padding, and blank
-tree indentation do not acquire a hover highlight.  Spaces within a
-subject or contact remain part of that content's hover range.  Semantic
-glyph foregrounds are retained on hover.
+Decorative gaps, margins, empty slots, alignment padding, and blank tree
+indentation do not acquire a hover highlight.  Spaces within a subject
+or contact remain part of that content's hover range.  Semantic glyph
+foregrounds are retained on hover.
 
 @node Header Lines
 @chapter Header Lines
@@ -430,10 +434,11 @@ windows, and cancellation commands still apply.
   Elfeed records the end of an observed feed update batch, including
 background updates and requests that produce no new entries.  Its
 header shows @samp{Failed} if an observed request fails.  Gnus records
-completed rescans by full group name; a failed rescan retains the
-previous completion time.  Mu4e uses its native index completion time.
-Index completion alone does not assert that mail retrieval succeeded.
-These times are not changed by simply redrawing a list.
+completed rescans by full group name; a failed rescan also shows
+@samp{Failed} while retaining the previous completion time in its hover
+text.  Mu4e uses its native index completion time.  Index completion
+alone does not assert that mail retrieval succeeded.  These times are
+not changed by simply redrawing a list.
 
   An em dash means that no corresponding time is known.  Tessera does
 not reconstruct Elfeed or Gnus update history from before observation
@@ -495,9 +500,11 @@ columns.  Both default to 0.  Each side also includes
   One space separates the action from the query or group and extra
 information from statistics.  One space also separates statistic items;
 the slash between displayed and total counts has no surrounding spaces.
-A flexible gap separates the left and right regions.  Long information
-and extra values yield space to the action and statistics; extremely
-narrow windows also shorten those regions.
+A flexible gap separates the left and right regions;
+@code{tessera-flex-gap-min-width} controls its minimum width
+(@pxref{Entry Spacing}).  Long information and extra values yield space
+to the action and statistics; extremely narrow windows also shorten
+those regions.
 
   Each region has a base face.  Field labels and values have their own
 faces, which take precedence for the attributes they specify.  Default
@@ -606,10 +613,11 @@ without refreshing native records.  Changing month title formatting,
 padding, or count spacing also redraws only the headings.
 
   At least one month remains expanded.  If point is inside a group
-being folded, Tessera selects the first entry in the next expanded
-month, or the last entry in the previous one.  Native Gnus and mu4e
-preview-follow settings continue to decide whether that selection also
-changes a visible message preview.
+being folded, Tessera moves to the first entry in the next expanded
+month, or the last entry in the previous one.  Gnus moves point without
+changing the selected article, while mu4e follows
+@code{mu4e-headers-open-after-move} when a message view window is
+visible.
 
   In a narrowed buffer, the destination must be an accessible entry,
 and at least one accessible month must remain expanded.  Folding,
@@ -652,7 +660,7 @@ open its records or mark them read.  Native behavior at the beginning
 or end of the result buffer is retained.
 
   A different command that selects a record inside a folded group
-expands that group.  This includes mu4e positioning by Message-ID.
+expands that group.  This includes mu4e positioning by Message-ID@.
 Isearch also expands a group permanently when it finds a match there.
 Folding is therefore only a visual and navigation filter: marked
 regions, native message collections, and bulk operations can still
@@ -1136,6 +1144,7 @@ all ordinary article operations.
 @node Gnus Mode
 @section Enabling Gnus Presentation
 
+@vindex tessera-gnus-mode-hook
 @deffn Command tessera-gnus-mode &optional arg
 Enable or disable the global Gnus adapter.  While enabled, it configures
 existing and future Summary buffers and tracks prepared Article
@@ -1147,11 +1156,14 @@ When called from Lisp, an omitted or @code{nil} @var{arg} enables it, as
 does a positive number; a nonpositive number disables it.  The symbol
 @code{toggle} toggles it.
 @end deffn
-@vindex tessera-gnus-mode-hook
-  The adapter saves @code{gnus-summary-line-format}, installs its native
-user-format entry, and sets the local layout to @code{two-line}.
-Disabling restores the saved settings and native Summary rows.  Public
-faces and options remain available after disabling.
+
+  Requiring @code{tessera-gnus} or @code{tessera-gnus-summary} and
+enabling @code{tessera-gnus-mode} defer loading Gnus libraries until a
+Summary buffer exists.  In a Summary buffer, the adapter saves
+@code{gnus-summary-line-format}, installs its native user-format entry,
+and sets the local layout to @code{two-line}.  Disabling restores the
+saved settings and native Summary rows.  Public faces and options remain
+available after disabling.
 
 @node Gnus Row Contents
 @section Gnus Row Contents
@@ -1322,7 +1334,7 @@ Spam and expirable article text inheriting
 Counts inheriting @code{gnus-summary-normal-read} and @code{shadow}.
 
 @item tessera-gnus-summary-thread-unread-count-face
-Counts inheriting @code{gnus-summary-normal-unread} and @code{bold}.
+Counts inheriting @code{bold} and @code{gnus-summary-normal-unread}.
 @end vtable
 
 @node Gnus Navigation
@@ -1377,13 +1389,14 @@ navigation continue to belong to mu4e.
 @node mu4e Mode
 @section Enabling mu4e Presentation
 
+@vindex tessera-mu4e-mode-hook
 @deffn Command tessera-mu4e-mode &optional arg
 Enable or disable the global mu4e Headers adapter.  The argument
 @var{arg} follows the convention described for @code{tessera-gnus-mode}
 in @ref{Gnus Mode}.  While enabled, the adapter applies to existing and
 future Headers buffers.
 @end deffn
-@vindex tessera-mu4e-mode-hook
+
   The initial local layout is @code{two-line}.  While active, Tessera
 replaces the native column header with the shared header line
 (@pxref{Header Lines}) and highlights the entry containing point.
@@ -1586,17 +1599,19 @@ render a row.
 @node Elfeed Mode
 @section Enabling Elfeed Presentation
 
+@vindex tessera-elfeed-mode-hook
 @deffn Command tessera-elfeed-mode &optional arg
 Enable or disable the global Elfeed Search adapter.  The argument
 @var{arg} follows the convention described for @code{tessera-gnus-mode}
 in @ref{Gnus Mode}.  While enabled, the adapter configures existing and
 future Search buffers.
 @end deffn
-@vindex tessera-elfeed-mode-hook
-  Activation saves the native print function, layout, separator date
+
+  Activation saves the native print function, layout, and separator date
 format.  It installs the Tessera print function, selects local
-@code{two-line} layout, and sets the separator date format to
-@code{nil}.  Disabling restores those settings and native rendering.
+@code{two-line} layout, and suppresses an uncustomized native separator
+date format only while month grouping is enabled (@pxref{Month
+Settings}).  Disabling restores those settings and native rendering.
 Existing native separator strings are kept in the default font rather
 than inheriting an adjacent icon font.
 
@@ -1707,42 +1722,37 @@ underline.  The unread variant retains unread emphasis.
 @node Refreshing the Display
 @chapter Refreshing the Display
 @cindex refreshing
-  Gnus and mu4e track native changes, theme changes, and shared
-appearance options during their normal update cycles.  All three entry
-views refresh widths and truncation after buffer-local font scaling.
-Thread counts and status slots keep their shared alignment.  After
-manually changing individual faces, use @kbd{M-x tessera-refresh-glyphs} to
-refresh resolved hover colors as well as text faces.
+  All three adapters track native changes, theme changes, buffer-local
+font scaling, and shared entry appearance options during their normal
+update cycles.  Entry views refresh widths and truncation after font
+remapping changes, and thread counts and status slots keep their shared
+alignment.  After manually changing individual faces, use
+@kbd{M-x tessera-refresh-glyphs} to refresh resolved hover colors as
+well as text faces.
 
   Gnus Summary retains point, mark, narrowing boundaries, and each
 window's position when changing month grouping or its date policy
 regenerates the summary.
 
   Elfeed Search preserves point, mark, narrowing boundaries, and each
-window's position across entry updates and full redraws, including native
-window resizing.  Positions follow their entries; when an entry no longer
-appears in the results, its positions fall back to the former row number.
+window's position across entry updates and full redraws, including
+shared appearance changes and native window resizing.  Positions follow
+their entries; when an entry no longer appears in the results, its
+positions fall back to the former row number.
 
-  In an active Elfeed Search buffer, force a local display update after
-changing a shared layout option by evaluating this form with @kbd{M-:}:
-
-@lisp
-(elfeed-search-update :force)
-@end lisp
-
-@noindent
-This redraws the search display; it is not a feed download.  Glyph
-options, the shared glyph style and color options, and the truncation
-marker redraw active views when changed through Customize or
+  Glyph options, the shared glyph style and color options, and the
+truncation marker redraw active views when changed through Customize or
 @code{setopt}.  Invalid glyph definitions are rejected before the option
 is changed.  Assigning with @code{setq} bypasses the setter.
 
 @deffn Command tessera-refresh-glyphs
-Validate the current glyph settings and redraw active Tessera views.
-Use after @code{setq} or face customization.  Preserve point's message,
-window positions, and native folding and marks.  Disabled adapters stay
-disabled; no mail or feeds are fetched.  Invalid settings signal an
-error.  The command does not save options to the customization file.
+Validate the current glyph settings, including
+@code{tessera-header-line-glyphs}, and redraw active Tessera views and
+their header lines.  Use after @code{setq} or face customization.
+Preserve point's message, window positions, and native folding and
+marks.  Disabled adapters stay disabled; no mail or feeds are fetched.
+Invalid settings signal an error.  The command does not save options to
+the customization file.
 
 The command also clears the cached availability of the optional Nerd
 Icons library, so the next glyph that needs it retries loading it.  Use
@@ -1781,12 +1791,6 @@ points.
 @node Entry Contexts
 @section Entry Contexts
 @cindex entry contexts
-@deftp {Data Type} tessera-entry-context
-The environment for rendering one native record.  Construct it with
-@code{make-tessera-entry-context} and keyword arguments for the fields
-below.  Accessors have the form
-@code{tessera-entry-context-@var{field}}.
-@end deftp
 @findex make-tessera-entry-context
 @findex tessera-entry-context-p
 @findex tessera-entry-context-backend
@@ -1798,6 +1802,13 @@ below.  Accessors have the form
 @findex tessera-entry-context-month-time
 @findex tessera-entry-context-month-unread
 @findex tessera-entry-context-month-undated
+@deftp {Data Type} tessera-entry-context
+The environment for rendering one native record.  Construct it with
+@code{make-tessera-entry-context} and keyword arguments for the fields
+below.  Accessors have the form
+@code{tessera-entry-context-@var{field}}.
+@end deftp
+
 @table @code
 @item backend
 The registered backend symbol.  It must match the renderer's backend.
@@ -1828,7 +1839,8 @@ this field from the registered month callback when grouping is enabled.
 
 @item month-undated
 Non-@code{nil} when the backend supplies a date reader but the record
-has no valid date.  The engine fills this field when grouping is enabled.
+has no valid date.  The engine fills this field when grouping is
+enabled.
 @end table
 
   An entry context is not a @code{tessera-x-context} snapshot request.
@@ -1844,7 +1856,7 @@ to select the registered definition.
 
 @defun tessera-entry-register backend &key context segments @
   glyph-slots layouts thread-layout month-date month-unread-p @
-  month-glyph month-warning-segment month-goto
+  month-glyph month-warning-segment month-goto month-entry-start
 Register or replace the definition for the non-@code{nil} symbol
 @var{backend}, returning that symbol.  Validate the new definition
 before installing it; invalid definitions signal an error without
@@ -1863,7 +1875,7 @@ when present it contains ordinary head and child entry layouts.  All
 references must name registered segments or slots, and property lists
 must use the supported keys and value types.
 
-  The five optional month callbacks connect native state to
+  The six optional month callbacks connect native state to
 @ref{Month Groups}.  @var{month-date} receives a context and returns an
 Emacs time value or @code{nil}; errors and invalid time values become
 missing dates.  @var{month-unread-p} receives a context and returns its
@@ -1881,8 +1893,17 @@ It is used when folding must move point to another group.  The callback
 should use native positioning and retain the application's configured
 preview-follow behavior.  Return non-@code{nil} after successful
 positioning, or @code{nil} to use the rendered entry's position as a
-fallback.  A backend without @var{month-date} does not
-participate in month grouping and does not display date warnings.
+fallback.
+
+  @var{month-entry-start} receives a context and the entry's line start.
+Return an earlier buffer position to include preceding text (such as a
+native dummy-root line) at the start of that entry for month grouping
+and folding, or return the line start or @code{nil} to keep the entry's
+own line start.  Non-integer return values and positions outside the
+range from the previous entry's end (or @code{point-min}) through the
+entry's line start are ignored, keeping the entry's own line start.  A
+backend without @var{month-date} does not participate in month grouping
+and does not display date warnings.
 
   Registration does not enable a mode, create a buffer, or refresh an
 existing view.  The adapter must arrange these operations.  Its context
@@ -1969,14 +1990,6 @@ discarded by these policies.
 @node Layout Objects
 @section Layout Objects
 
-@deftp {Data Type} tessera-entry-layout
-Placement of leading content and left and right segments.  Construct
-with @code{make-tessera-entry-layout} and field keywords.  The fields
-below default to @code{nil}.  Their accessors use the prefix
-@code{tessera-entry-layout-}; for example,
-@code{tessera-entry-layout-main-left-segments} reads
-@code{main-left-segments}.
-@end deftp
 @findex make-tessera-entry-layout
 @findex tessera-entry-layout-p
 @findex tessera-entry-layout-main-glyph-slots
@@ -1989,6 +2002,15 @@ below default to @code{nil}.  Their accessors use the prefix
 @findex tessera-entry-layout-main-leading-segments
 @findex tessera-entry-layout-extra-leading-segments
 @findex tessera-entry-layout-leading-width
+@deftp {Data Type} tessera-entry-layout
+Placement of leading content and left and right segments.  Construct
+with @code{make-tessera-entry-layout} and field keywords.  The fields
+below default to @code{nil}.  Their accessors use the prefix
+@code{tessera-entry-layout-}; for example,
+@code{tessera-entry-layout-main-left-segments} reads
+@code{main-left-segments}.
+@end deftp
+
 @table @code
 @item main-glyph-slots
 Slot references for the main line's prefix.
@@ -2030,11 +2052,6 @@ registered thread layout take precedence.
 registering slots.  A glyph contains presentation data; native state
 selection belongs to its slot's selector.
 
-@deftp {Data Type} tessera-glyph
-Alternative visual forms, a face, and a visibility flag.  Construct with
-@code{make-tessera-glyph}; fields are @code{ascii}, @code{unicode},
-@code{nerd-icons}, @code{face}, and @code{hidden}.
-@end deftp
 @findex make-tessera-glyph
 @findex tessera-glyph-p
 @findex tessera-glyph-ascii
@@ -2042,6 +2059,12 @@ Alternative visual forms, a face, and a visibility flag.  Construct with
 @findex tessera-glyph-nerd-icons
 @findex tessera-glyph-face
 @findex tessera-glyph-hidden
+@deftp {Data Type} tessera-glyph
+Alternative visual forms, a face, and a visibility flag.  Construct with
+@code{make-tessera-glyph}; fields are @code{ascii}, @code{unicode},
+@code{nerd-icons}, @code{face}, and @code{hidden}.
+@end deftp
+
   The ASCII form is required, even for hidden glyphs.  Unicode and Nerd
 Icons forms are optional.  The fields follow the value contracts in
 @ref{Customizing Glyphs}, except that the object's ASCII field must
@@ -2091,11 +2114,6 @@ rendering does not reserve a slot width.
 @node Glyph Slots
 @section Glyph Slots
 
-@deftp {Data Type} tessera-glyph-slot
-A fixed-width channel with one selected variant.  Construct with
-@code{make-tessera-glyph-slot}; fields are @code{name}, @code{selector},
-@code{width}, @code{align}, and @code{glyphs}.
-@end deftp
 @findex make-tessera-glyph-slot
 @findex tessera-glyph-slot-p
 @findex tessera-glyph-slot-name
@@ -2103,6 +2121,12 @@ A fixed-width channel with one selected variant.  Construct with
 @findex tessera-glyph-slot-width
 @findex tessera-glyph-slot-align
 @findex tessera-glyph-slot-glyphs
+@deftp {Data Type} tessera-glyph-slot
+A fixed-width channel with one selected variant.  Construct with
+@code{make-tessera-glyph-slot}; fields are @code{name}, @code{selector},
+@code{width}, @code{align}, and @code{glyphs}.
+@end deftp
+
   The name is a non-@code{nil} symbol unique within its backend.  The
 selector receives an entry context and returns a variant symbol or
 @code{nil}.  Width is a positive integer in columns; alignment is
@@ -2130,8 +2154,12 @@ its name and boolean properties:
 @noindent
 @code{:reserve t} hides the selected glyph while reserving its display
 space, which can align a second line with the first.  @code{:optional t}
-omits a slot, including its width, when the selector returns @code{nil}.
-An unknown variant still warns and reserves empty space.
+omits a slot, including its width, when its selector returns @code{nil}
+or selects a @code{:hidden t} glyph, provided @code{glyph-slots-align}
+is @code{nil} or the slot is inside an inline @code{(:slots @dots{})}
+group; packed prefix slots with @code{left} or @code{right} alignment
+retain their width.  An unknown variant still warns and reserves empty
+space.
 
   Within a segment list, @code{(:slots @var{slot} @dots{})} places a
 nonempty group of fixed-width slots inline with text.  Each @var{slot}
@@ -2154,12 +2182,14 @@ error.  The context provider runs with the current buffer as its buffer
 argument.
 @end defun
 
-  @var{prefix}, when supplied, is native non-displaying text placed
-before the content.  It is excluded from width allocation and anchors
-layout outside content hover ranges.  The adapter is responsible for
-supplying its non-displaying properties.  Without it, the engine inserts
-a zero-width anchor.  Preserve the result's properties when inserting
-it.
+  @var{prefix}, when supplied and nonempty, is native text placed before
+the content.  It is excluded from width allocation and anchors layout
+outside content hover ranges.  The engine copies @var{prefix} and
+applies a zero-width @code{display} property and inert hover and
+interaction properties to it, replacing any @code{display} property
+supplied on @var{prefix}.  When @var{prefix} is omitted or empty, the
+engine inserts a zero-width anchor.  Preserve the result's properties
+when inserting it.
 
   When there is no display window, the engine cannot allocate fields to
 a window width.  Render again for the intended window when establishing
@@ -2219,16 +2249,40 @@ are zero-based indexes; buffer positions use ordinary Emacs positions.
 Return @code{nil} when no displayed segment has an anchor.
 @end defun
 
-@defun tessera-entry-save-point
-Return an opaque snapshot of point within its logical entry.  It
-contains a marker that must later be released through restoration.
+@defun tessera-entry-save-positions &optional identity
+Return an opaque snapshot of point, the mark and its activation state,
+other windows' points in the current buffer, and any narrowing
+boundaries.  Include positions outside the narrowed region.  When
+@var{identity} is non-@code{nil}, identify entries across full-buffer
+replacement; otherwise each entry's line start must survive the redraw.
+If @var{identity} is a function, call it in the widened buffer with each
+saved line start before @code{point-max} to obtain an entry identity
+compared with @code{equal}, or @code{nil} when the line has no identity.
+Otherwise @var{identity} names a text property read at each saved line
+start and compared with @code{eq}.  The snapshot contains markers that
+must later be released through @code{tessera-entry-restore-positions}.
 @end defun
 
-@defun tessera-entry-restore-point snapshot
-Restore point from @var{snapshot} in its original buffer when possible.
-An anchored position follows the newly rendered anchor; other positions
-retain their character offset, bounded by the new line end.  Release the
-saved marker even if restoration cannot complete.
+@defun tessera-entry-restore-positions snapshot &optional locate
+Restore point, mark, other windows displaying the current buffer, and
+narrowing boundaries from @var{snapshot} in the current buffer, and
+release all saved markers.  Point, mark, and window points follow the
+new navigation anchor when previously anchored; other positions and
+narrowing boundaries retain their character offsets within their lines.
+Positions recorded at the end of the buffer move to the new end of the
+buffer.
+
+When @var{snapshot} saved an entry identity via a function and the saved
+line start is at @code{point-max} or the function no longer returns an
+@code{equal} value there in the widened buffer, call @var{locate} with
+the saved identity when non-@code{nil} to obtain its line start, or
+@code{nil}.  When @var{snapshot} used a text property and the property
+at the saved line start is no longer @code{eq} to the saved identity,
+search the widened buffer for that property value; if it is absent and
+@var{locate} is non-@code{nil}, call @var{locate} with the identity to
+obtain a fallback line start, or @code{nil}.  Restore @code{mark-active}
+and @code{deactivate-mark}, and release every marker even if restoration
+cannot complete.
 @end defun
 
   Use @code{unwind-protect} around a redraw so restoration and marker
@@ -2349,11 +2403,6 @@ ones; the last visible row determines the bottom boundary.
 required by the native view.  A native root absent from the results is
 not reconstructed here.
 
-@deftp {Data Type} tessera-thread-context
-The position of one member in a displayed native thread.  Construct with
-@code{make-tessera-thread-context}, or obtain it from
-@code{tessera-thread-build-contexts}.
-@end deftp
 @findex make-tessera-thread-context
 @findex tessera-thread-context-p
 @findex tessera-thread-context-id
@@ -2363,6 +2412,12 @@ The position of one member in a displayed native thread.  Construct with
 @findex tessera-thread-context-last
 @findex tessera-thread-context-total
 @findex tessera-thread-context-unread
+@deftp {Data Type} tessera-thread-context
+The position of one member in a displayed native thread.  Construct with
+@code{make-tessera-thread-context}, or obtain it from
+@code{tessera-thread-build-contexts}.
+@end deftp
+
   The constructor keywords are @code{:id}, @code{:parent}, @code{:root},
 @code{:path}, @code{:first}, @code{:last}, @code{:total}, and
 @code{:unread}.  IDs are opaque native identifiers.  @code{first}
@@ -2401,25 +2456,29 @@ Discard the cache before changing paths or starting another refresh.
 @node Thread Layouts and Segments
 @section Thread Layouts and Segments
 
+@findex make-tessera-thread-layout
+@findex tessera-thread-layout-p
+@findex tessera-thread-layout-head
+@findex tessera-thread-layout-child
 @deftp {Data Type} tessera-thread-layout
 A pair of ordinary entry layouts, in fields @code{head} and
 @code{child}.  Construct with @code{make-tessera-thread-layout} and
 register it with @code{tessera-entry-register}'s @code{:thread-layout}
 argument.
 @end deftp
-@findex make-tessera-thread-layout
-@findex tessera-thread-layout-p
-@findex tessera-thread-layout-head
-@findex tessera-thread-layout-child
+
   When an entry context supplies thread membership, @code{first} selects
 @code{head}; other members select @code{child}.  A @code{nil} thread
 context selects the ordinary layout.  Both thread layouts are validated
 with the backend's normal segments and slots.
 
-@defun tessera-thread-count context
+@defun tessera-thread-count context &optional face unread-face
 Return an unread/total string for the thread in the entry @var{context},
-with default semantic styling and count help.  Return @code{nil} without
-thread membership.
+with count hover help, or @code{nil} without thread membership.
+Optional @var{face} and @var{unread-face} override the faces used when
+the thread has zero or positive unread counts, respectively.  When
+omitted or @code{nil}, they default to @code{tessera-glyph-muted-face}
+and @code{tessera-glyph-accent-face}.
 @end defun
 
 @defun tessera-thread-prefix context &optional width
@@ -2512,6 +2571,8 @@ tooltip, leaving the buffer's contents intact.  Use
 @code{tessera-header-line-refresh} after changing external provider
 data.
 
+@findex make-tessera-header-line-context
+@findex tessera-header-line-context-p
 @findex tessera-header-line-context-view
 @findex tessera-header-line-context-buffer
 @findex tessera-header-line-context-window
@@ -2595,8 +2656,8 @@ string.  The caller supplies its tooltip and interaction properties.
 @defun tessera-header-line-statistic context id value help @
   &optional face
 Return a glyph and formatted @var{value}, with @var{help} as the
-tooltip.  @var{id} is a header glyph ID.  Optional @var{face} styles the
-value; otherwise it inherits the surrounding statistics region.  A
+tooltip.  @var{id} is a header glyph ID@.  Optional @var{face} styles
+the value; otherwise it inherits the surrounding statistics region.  A
 hidden glyph leaves the value visible.
 @end defun
 
@@ -2678,13 +2739,13 @@ existing entries when changing this state.  Call this only after entry
 rows and their layout properties exist.
 @end defun
 
-@defun tessera-month-sync
+@deffn Command tessera-month-sync
 Rebuild month groups, headings, counts, and fold overlays in the current
 buffer.  Preserve fold state for months still present, discard absent
-months, and expand new ones.  This function does not refresh native
+months, and expand new ones.  This command does not refresh native
 records or enable an adapter.  It includes records outside a narrowed
 region and preserves the buffer's restriction.
-@end defun
+@end deffn
 
 @defun tessera-month-clear &optional preserve-state
 Remove month display and disable month participation in the current
@@ -2720,6 +2781,7 @@ native summary formatter's dynamically supplied mark and contact state.
 Retain the four native mark characters and navigation metadata.  This
 function is a format callback, not a standalone header formatter.
 @end defun
+
 @findex gnus-user-format-function-tessera
   @code{gnus-user-format-function-tessera} aliases that callback for
 Gnus's @samp{%u&tessera;} format entry.  The adapter arranges the
@@ -2755,14 +2817,11 @@ Its functions take no arguments.  The Headers adapter uses it to mark
 its view for refresh.
 @end defvar
 
-@defun tessera-mu4e-thread-invalidate
-Invalidate the current buffer's cached fold list after native edits.
-@end defun
-
 @defun tessera-mu4e-thread-folds
-Return native fold overlays in buffer order, rebuilding the cache when
-invalid.  Treat the list and overlays as native state, not as copies
-owned by the caller.
+Return a fresh list of native @code{mu4e-thread-folded} overlays across
+the whole current buffer in start-position order, widening temporarily
+so folds outside a narrowed region are included.  The returned overlays
+remain native state owned by mu4e.
 @end defun
 
 @defun tessera-mu4e-thread-fold-at position
@@ -2793,7 +2852,6 @@ message state, and face settings described below.
   If changing @code{tessera-entry-layout} has no effect, check the
 buffer's local value and whether native threading is active.  Activation
 sets a local two-line default, and threading selects its own layout.
-For Elfeed, force a Search update after changing shared options.
 @xref{Refreshing the Display}.
 
   If an entry appears to have incorrect spacing, check dimensions,
@@ -2845,5 +2903,9 @@ are covered in @ref{Troubleshooting,,, tessera-x, Tessera X}.
 @node Symbol Index
 @unnumbered Symbol Index
 @printindex fn
+
+@node Key Index
+@unnumbered Key Index
+@printindex ky
 
 @bye

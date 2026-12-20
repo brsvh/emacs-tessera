@@ -137,9 +137,8 @@ heights.  For example, in your initialization file:
         tessera-entry-bottom-padding 0.1)
 #+end_src
 
-Gnus and mu4e track shared appearance changes during their normal update cycles.
-In an active Elfeed Search buffer, redraw after changing these settings with ~M-:
-(elfeed-search-update :force)~.
+All three adapters track shared appearance changes during their normal update
+cycles.
 
 *** Month Groups
 
@@ -484,8 +483,7 @@ does not enable their modes or require native clients.  See the
 ** Build
 
 Run these commands from the checkout root.  Use Emacs, GNU Make, GNU tar, and
-Texinfo.  ~nix develop~ supplies the build tools; Emacs and backend libraries must
-also be available.
+Texinfo.  ~nix develop~ supplies the build tools; Emacs must also be available.
 
 *** Packages
 
@@ -498,18 +496,15 @@ make archive PACKAGE=tessera-x
 
 Archives are written to ~dist/PACKAGE-VERSION.tar~ with the package's Info manual
 and directory entry.  For descriptions, autoloads, local bytecode, and archives
-together, use ~make all~.  Compilation runs Emacs with ~-Q~; provide external
-library directories explicitly:
+together, use ~make all~; use ~make compile~ for bytecode only:
 
 #+begin_src sh
-make all EMACS_LOAD_PATH="/path/to/elfeed /path/to/mu4e"
+make all
+make compile
 #+end_src
 
-The experimental package can be compiled without any external packages:
-
-#+begin_src sh
-make compile PACKAGE=tessera-x
-#+end_src
+Both targets compile all three packages (~tessera~, ~tessera-x~, and ~elfeed-x~)
+with ~emacs -Q~ without requiring external client libraries (~elfeed~ or ~mu4e~).
 
 ~PACKAGE=...~ also selects one package for ~all~, ~compile~, and ~clean~.  ~make clean~
 removes generated Lisp files and package archives.

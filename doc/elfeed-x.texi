@@ -59,6 +59,7 @@ Documentation License''.
 * Copying::             The GNU Free Documentation License.
 * Concept Index::       Topics covered in this manual.
 * Symbol Index::        Commands, options, and interfaces.
+* Key Index::           Key bindings described in this manual.
 @end menu
 
 @node Getting Started
@@ -94,8 +95,8 @@ WebKit support is configured separately (@pxref{WebKit Windows}).
 it with @kbd{M-x}.  From Lisp, a positive argument enables the mode;
 zero or a negative argument disables it.  Repeated enabling does not
 duplicate hooks or timers.  The modes apply to existing and future
-matching buffers.  Use @kbd{M-x customize-group @key{RET} elfeed-x}
-to find the package's settings.
+matching buffers.  Use @kbd{M-x customize-group @key{RET} elfeed-x
+@key{RET}} to find the package's settings.
 
 @node Scheduled Updates
 @chapter Scheduled Updates
@@ -113,6 +114,7 @@ The next attempt follows the normal interval.
 keep their native behavior.  Elfeed X neither cancels retrieval already
 in progress nor manages timers created by other configurations.
 
+@vindex elfeed-x-auto-update-mode-hook
 @deffn Command elfeed-x-auto-update-mode &optional arg
 Enable or disable scheduled updates globally.  Enabling starts the timer
 after the next @code{elfeed} command.  If a Search, article, or Tree
@@ -163,6 +165,7 @@ move through Search results.  With the default bindings, @kbd{n}
 display the entry at its new position.  Focus stays in Search.  Merely
 moving through Search never opens an article window.
 
+@vindex elfeed-x-search-follow-mode-hook
 @deffn Command elfeed-x-search-follow-mode &optional arg
 Enable or disable continuous reading in all Search buffers.  After a
 configured navigation command, display the entry at point in the first
@@ -221,6 +224,7 @@ selected Search window.  When the article occupies a different window,
 Elfeed X can fit the widget to the article's actual window after
 rendering, without moving focus.
 
+@vindex elfeed-x-webkit-mode-hook
 @deffn Command elfeed-x-webkit-mode &optional arg
 Enable or disable article widget fitting globally.  Enabling installs
 an @code{elfeed-show-update-hook} function and fits existing visible
@@ -309,5 +313,9 @@ see @ref{Header Providers,,, tessera, Tessera}.
 @node Symbol Index
 @unnumbered Symbol Index
 @printindex fn
+
+@node Key Index
+@unnumbered Key Index
+@printindex ky
 
 @bye

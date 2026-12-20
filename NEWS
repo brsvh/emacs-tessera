@@ -33,8 +33,10 @@ added to 'elfeed-x-search-follow-commands'.
 
 ** WebKit widgets can fit the actual article window after rendering.
 'elfeed-x-webkit-mode' adjusts widget dimensions without selecting the article
-window.  Configure the optional 'elfeed-webkit' renderer and its bindings
-separately.  The fitting mode has no effect without xwidget support.
+window.  Enabling or disabling it before 'elfeed-show' loads preserves Elfeed
+4's default 'elfeed-show-update-hook'.  Configure the optional 'elfeed-webkit'
+renderer and its bindings separately.  The fitting mode has no effect without
+xwidget support.
 
 * Changes in Tessera 0.1.1
 
@@ -138,8 +140,9 @@ retaining earlier paths after successive message updates.
 ** Shared spacing option names.
 'tessera-entry-safe-gap' is now 'tessera-safe-gap', and
 'tessera-entry-flex-gap-min-width' is now 'tessera-flex-gap-min-width'.
-Entries and month headings share these settings.  Because Tessera is still
-below version 1.0, the old names are not retained as compatibility aliases.
+Entries, header lines, and month headings share these settings.  Because
+Tessera is still below version 1.0, the old names are not retained as
+compatibility aliases.
 
 ** Elfeed row updates preserve narrowed views and reuse month groups.
 Updating entries redraws their full-buffer rows even when Search is narrowed.
@@ -149,13 +152,56 @@ groups and refresh their counts and display without regrouping all entries.
 Read-state updates are faster in large Search buffers, including when the
 buffer is displayed in several windows.
 
+** Display modes defer loading native application libraries.
+Enabling 'tessera-gnus-mode', 'tessera-mu4e-mode', or 'tessera-elfeed-mode'
+installs mode hooks and defers loading Gnus, mu4e, or Elfeed libraries until a
+matching buffer exists.  Loading the view libraries likewise makes their
+options and faces available without loading the native clients.
+
+** Elfeed Search tracks appearance changes automatically.
+Active Elfeed Search buffers now refresh automatically after shared appearance,
+glyph, or month option changes, as well as theme and font-scaling changes,
+while preserving point, mark, narrowing boundaries, and window positions.
+Manual '(elfeed-search-update :force)' calls are no longer needed after
+changing shared options.
+
+** Uniform hover highlighting across entry views.
+Entry segments across Gnus Summary, mu4e Headers, and Elfeed Search now use
+'tessera-entry-hover-face' uniformly, so customizing that face applies
+consistently across all three views.
+
+** Public Lisp interface updates and removals.
+'tessera-entry-save-positions' and 'tessera-entry-restore-positions' are now
+public and preserve point, mark, narrowing boundaries, and window positions
+across redraws.  They replace 'tessera-entry-save-point' and
+'tessera-entry-restore-point', which have been removed.
+
+'tessera-mu4e-thread-invalidate' has been removed because
+'tessera-mu4e-thread-folds' now reads native fold overlays directly without a
+cache.
+
+'tessera-month-sync' is now an interactive command.  'tessera-thread-count'
+accepts optional FACE and UNREAD-FACE arguments to override its default read
+and unread faces.  'tessera-refresh-glyphs' now also validates
+'tessera-header-line-glyphs' and refreshes active header lines.
+
 * Changes in Tessera X 0.1.1
+
+** Tessera X requires Tessera 0.1.1 or later.
+The 'tessera-x' package now requires 'tessera' 0.1.1 or later so Gnus context
+preparation can share its public position-preservation helpers.
 
 ** Linked-page parsing has a separate input size limit.
 'tessera-x-elfeed-fetch-max-bytes' defaults to 2097152 bytes (2 MiB).
 Larger responses retain the stored feed body without decoding or HTML
 parsing.  Set the option to nil to disable this limit.  The check occurs
 after retrieval and does not limit the HTTP transfer or response buffer.
+
+** Safer MIME decoding and linked-page retrieval.
+MIME extraction decodes only standard RFC 2045 transfer encodings and preserves
+RFC 6532 UTF-8 attachment filenames.  Elfeed linked-page retrieval runs
+non-interactively, follows only HTTP and HTTPS redirects, and neither sends nor
+stores cookies or authentication credentials.
 
 ** Experimental context requests preserve newer work during completion.
 A request cancelled or replaced by a mode hook or cleanup function no longer
@@ -166,7 +212,9 @@ fails instead of publishing a dead buffer.
 
 For Lisp producers, 'tessera-x-context-start' now signals a user error if
 cleanup cancels or supersedes the new request during startup.  A normal return
-always supplies the source buffer's current pending request.
+always supplies the source buffer's current pending request.  The new function
+'tessera-x-context-cancel' cancels a pending context request and runs its
+cleanup functions without discarding the previous snapshot.
 
 ** Resource cleanup continues after errors and quits.
 A cleanup error or quit no longer prevents attempts to release remaining
@@ -185,6 +233,12 @@ Snapshots display 'unknown' for unusable dates, including mu4e's no-date
 marker, while preserving valid Unix epoch dates.  Elfeed's today command skips
 entries without a usable timestamp instead of failing or changing their
 stored dates.
+
+** Elfeed snapshots format authors and respect title overrides.
+Elfeed snapshots format structured author metadata as readable text combining
+available names, email addresses, and URIs rather than raw Lisp structures.
+Snapshots also respect native Elfeed entry and feed title overrides for item
+subjects and group labels.
 
 * Changes in Tessera 0.1.0
 

@@ -102,7 +102,7 @@ see @ref{Programming Contexts}.
 @node Requirements
 @section Requirements
 @cindex installation
-  Tessera X requires Emacs 30.1 or later and Tessera 0.1.0 or later.
+  Tessera X requires Emacs 30.1 or later and Tessera 0.1.1 or later.
 Install Tessera's dependencies as well, including Alert 1.2 or later.
 You can prepare snapshots without enabling a Tessera display mode.
 @xref{Requirements,,, tessera, Tessera}.
@@ -321,7 +321,7 @@ result filter from the local index.
   mu4e expansion uses the current message's @samp{Message-ID} to find
 related records.  It retains selected descendants already in the
 results, adds descendants from the index, and removes duplicates.  A
-missing identifier fails the request.  The Headers query remains
+missing identifier signals a user error.  The Headers query remains
 unchanged, and no mail is fetched from a server.  Unindexed mail and
 unavailable relatives can still be absent.
 
@@ -526,6 +526,10 @@ skips all linked-page retrieval.
 
   Only links beginning with @samp{http://} or @samp{https://} enter the
 queue.  Entries without an eligible link retain their stored content.
+Linked-page retrieval runs non-interactively and neither sends nor
+stores cookies or authentication credentials.  It follows only HTTP and
+HTTPS redirects, up to the nonnegative integer value of
+@code{url-max-redirections}; other values allow no redirects.
 
 @cindex content types
   Successful responses must have a status in the 200--299 range and a
@@ -541,8 +545,10 @@ This is not a specialized article extractor, so page navigation can
 remain in the text.  See @ref{Text Extraction}.
 
 @cindex HTTP fallback
-  A startup error, unsupported media type, HTTP failure, empty result,
-or timeout retains stored feed content.  The note begins @samp{Using
+  Linked-page retrieval falls back to stored feed content on a startup
+error, unsupported redirect scheme, excess redirects, authentication
+challenge (HTTP 401 or 407), other HTTP failure, unsupported media type,
+oversized body, empty result, or timeout.  The note begins @samp{Using
 stored feed content:} and records the reason.  An individual failed page
 does not fail the whole snapshot.  If no stored body exists, the entry's
 metadata is still retained.  Attachment and enclosure URLs remain
@@ -563,18 +569,18 @@ as one.  Different source buffers have independent request limits.
 
 @defopt tessera-x-elfeed-fetch-max-bytes
 Maximum linked response body size to decode and parse, initially
-@code{2097152} bytes (2 MiB).  Larger bodies fall back to stored feed
+@code{2097152} bytes (2 MiB)@.  Larger bodies fall back to stored feed
 content before decoding or HTML parsing.  The value is a nonnegative
 integer, or @code{nil} for no limit.  This check takes place after the
 response arrives; it does not bound the HTTP transfer or its buffer.
 @end defopt
 
-  Eligibility, timeout, concurrency, and the parsing size limit are
-captured when a request is built.  Options can have global or
-buffer-local values; changing them does not reconfigure active requests.
-Completing transfers in another
-order does not reorder the snapshot.  Character budgets limit the
-rendered result, not the HTTP transfers.
+  Eligibility, timeout, concurrency, the parsing size limit, and
+@code{url-max-redirections} are captured when a request is built.
+Options can have global or buffer-local values; changing them does not
+reconfigure active requests.  Completing transfers in another order does
+not reorder the snapshot.  Character budgets limit the rendered result,
+not the HTTP transfers.
 
 @node Snapshot Contents
 @section Snapshot Contents
@@ -645,15 +651,20 @@ attachment descriptions separately from body text.
   For a @samp{multipart/alternative} message, extraction prefers a
 direct @samp{text/plain} alternative, then @samp{text/html}, then the
 first available part.  Other multipart messages are traversed in MIME
-order.  Plain text is decoded using its declared charset when possible;
-HTML is rendered with Emacs's Simple HTML Renderer (SHR)@.
+order.  MIME body decoding accepts only standard RFC 2045 transfer
+encodings (@samp{7bit}, @samp{8bit}, @samp{binary},
+@samp{quoted-printable}, and @samp{base64}), or an unspecified encoding;
+other transfer encodings are left undecoded.  Plain text is decoded
+using its declared charset when possible; HTML is rendered with Emacs's
+Simple HTML Renderer (SHR)@.
 
   Attachments contribute names and media types to metadata; their file
-contents are not inserted as body text.  Other non-text parts are listed
-by type.  Extraction disables signature verification and decryption.
-An encrypted part contributes a notice that it has not been decrypted.
-A MIME error or a message with no extractable body retains metadata and
-an explanatory content note.
+contents are not inserted as body text.  UTF-8 attachment filenames
+(RFC 6532) are preserved.  Other non-text parts are listed by type.
+Extraction disables signature verification and decryption.  An encrypted
+part contributes a notice that it has not been decrypted.  A MIME error
+or a message with no extractable body retains metadata and an
+explanatory content note.
 
 @cindex HTML conversion
   HTML conversion uses SHR at a width of 80 columns, with images and
@@ -911,9 +922,9 @@ object and snapshot buffer have been installed.
 @end defopt
 
   The hook also runs for an empty successful snapshot.  Tessera does not
-select a window when publishing, and it preserves source point, mark, and
-region activation around the hook.  Hook functions remain responsible
-for their own window changes or other side effects.
+select a window when publishing, and it preserves source point, mark,
+and region activation around the hook.  Hook functions remain
+responsible for their own window changes or other side effects.
 
   If a hook function signals an error, Tessera reports it without
 invalidating the snapshot.  As with ordinary hook iteration, the error
@@ -980,12 +991,6 @@ context object for the request as a whole.  Fill records while the
 request is pending; consumers read them after successful publication.
 
 @cindex source items
-@deftp {Data Type} tessera-x-item
-A record supplied by a backend.  Construct one with
-@code{make-tessera-x-item}, using keyword arguments for its fields.
-Read fields with accessors named @code{tessera-x-item-@var{field}}.  Use
-@code{setf} to fill content while the request is pending.
-@end deftp
 @findex make-tessera-x-item
 @findex tessera-x-item-p
 @findex tessera-x-item-id
@@ -999,6 +1004,13 @@ Read fields with accessors named @code{tessera-x-item-@var{field}}.  Use
 @findex tessera-x-item-data
 @findex tessera-x-item-body
 @findex tessera-x-item-note
+@deftp {Data Type} tessera-x-item
+A record supplied by a backend.  Construct one with
+@code{make-tessera-x-item}, using keyword arguments for its fields.
+Read fields with accessors named @code{tessera-x-item-@var{field}}.  Use
+@code{setf} to fill content while the request is pending.
+@end deftp
+
 @table @code
 @item id
 A backend-local identity.  Use a stable value suitable for @code{equal}.
@@ -1039,11 +1051,6 @@ An optional explanation of missing content or retrieval behavior.
 recursively copy items or protect their fields from later mutation.
 
 @cindex context objects
-@deftp {Data Type} tessera-x-context
-A request and its eventual result.  Producers normally obtain it from
-@code{tessera-x-context-start}; constructing the structure alone does
-not install a live request in a source buffer.
-@end deftp
 @findex make-tessera-x-context
 @findex tessera-x-context-p
 @findex tessera-x-context-backend
@@ -1057,6 +1064,12 @@ not install a live request in a source buffer.
 @findex tessera-x-context-error
 @findex tessera-x-context-max-characters
 @findex tessera-x-context-body-max-characters
+@deftp {Data Type} tessera-x-context
+A request and its eventual result.  Producers normally obtain it from
+@code{tessera-x-context-start}; constructing the structure alone does
+not install a live request in a source buffer.
+@end deftp
+
   Accessors have the form @code{tessera-x-context-@var{field}}.  The
 fields @code{backend}, @code{source}, @code{scope}, @code{items}, and
 @code{created} record the backend symbol, source buffer, scope label,
@@ -1073,9 +1086,9 @@ them.
 @node Request Lifecycle
 @subsection Request Lifecycle
 
-  Start the request before retrieving content, then finish or fail it
-after checking that it is still current.  Register resource cleanup
-during preparation so every completion path can release it.
+  Start the request before retrieving content, then finish, fail, or
+cancel it after checking that it is still current.  Register resource
+cleanup during preparation so every completion path can release it.
 
 @defun tessera-x-context-start backend scope items
 Start a request in the current buffer and return its context object.
@@ -1132,7 +1145,6 @@ signalled to the caller.  A producer should handle errors from its own
 retrieval and completion path.  Completion itself does not select a
 window or move the source's point or region.
 
-@cindex resource cleanup
 @defun tessera-x-context-fail context error-data
 If @var{context} is still current and pending, record @var{error-data},
 set state to @code{failed}, clear the source's pending request, release
@@ -1140,6 +1152,14 @@ registered resources, and report the failure in the echo area.  Retain
 the previous successful snapshot.  Ignore obsolete requests.
 @end defun
 
+@defun tessera-x-context-cancel context
+If @var{context} is still current and pending, clear its source
+buffer's pending request, set its state to @code{cancelled}, and
+release registered resources.  Retain the source buffer's previous
+successful snapshot.  Ignore obsolete requests.
+@end defun
+
+@cindex resource cleanup
   Register cleanup functions in @code{tessera-x-context-cleanup} as soon
 as resources exist.  They take no arguments and must not assume that the
 current buffer is the source.  Cleanup runs on success, failure, and
@@ -1227,10 +1247,13 @@ selecting descendants or grouping conversations.  These operations use
 the supplied records; they do not query a mail server or index.
 
 @defun tessera-x-message-ids value
-Normalize message identifiers from a string, list, or vector.  Split
-string members at whitespace, remove surrounding angle brackets from
-each token, ignore non-string members, and return a list of strings.
-This is normalization, not a complete message-header parser.
+Normalize message identifiers from @var{value}, which may be a string,
+list, or vector, ignoring non-string members and returning a list of
+strings.  For each string member, remove RFC 822 comments; whenever
+angle brackets appear, extract the contents of each @samp{<@dots{}>}
+bracketed identifier and ignore surrounding text.  Split on whitespace
+only for bare identifiers containing no angle brackets.  This is
+normalization, not a complete message-header parser.
 @end defun
 
 @defun tessera-x-native-parent-stack identity level stack
