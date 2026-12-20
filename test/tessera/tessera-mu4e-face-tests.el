@@ -7,7 +7,6 @@
 ;;; Code:
 
 (require 'ert)
-(require 'cl-lib)
 (require 'mu4e-headers)
 (require 'tessera-mu4e-headers)
 (require 'tessera-test-support)
@@ -54,45 +53,32 @@
 
 (ert-deftest
     tessera-mu4e-headers-faces-isolate-contact-and-date-state ()
-  (let* ((attributes '((default :foreground)
-                       (mu4e-header-face :foreground)
-                       (mu4e-unread-face :foreground :inherit)))
-         (saved
-          (mapcar
-           (lambda (spec)
-             (cons (car spec)
-                   (cl-loop for attribute in (cdr spec)
-                            append
-                            (list attribute
-                                  (face-attribute
-                                   (car spec) attribute)))))
-           attributes)))
-    (unwind-protect
-        (progn
-          (set-face-attribute 'default nil :foreground "blue")
-          (set-face-attribute 'mu4e-header-face nil :foreground "red")
-          (set-face-attribute 'mu4e-unread-face nil
-                              :foreground 'unspecified
-                              :inherit nil)
-          (dolist (flags '((seen draft) (seen trashed) (seen flagged)
-                           (unread draft) (unread trashed)
-                           (new seen)))
-            (dolist (role '(contact date))
-              (let* ((message (list :flags flags))
-                     (unread (or (memq 'unread flags)
-                                 (memq 'new flags)))
-                     (text (tessera-mu4e-headers--styled-text
-                            role message "Text"))
-                     (face (get-text-property 0 'face text)))
-                (should (equal (face-attribute face :foreground nil t)
-                               (if unread "blue" "red")))
-                (should (eq (face-attribute face :weight nil t)
-                            (if unread 'bold 'normal)))
-                (should (eq (face-attribute face :slant nil t)
-                            (if (eq role 'contact)
-                                'italic 'normal)))))))
-      (dolist (spec saved)
-        (apply #'set-face-attribute (car spec) nil (cdr spec))))))
+  (let ((frame (selected-frame)))
+    (tessera-tests--with-face-attributes
+     '((bold :foreground unspecified)
+       (italic :foreground unspecified)
+       (bold-italic :foreground unspecified)
+       (default :foreground "blue")
+       (mu4e-header-face :foreground "red")
+       (mu4e-unread-face :foreground unspecified :inherit nil))
+     (dolist (flags '((seen draft) (seen trashed) (seen flagged)
+                      (unread draft) (unread trashed)
+                      (new seen)))
+       (dolist (role '(contact date))
+         (let* ((message (list :flags flags))
+                (unread (or (memq 'unread flags)
+                            (memq 'new flags)))
+                (text (tessera-mu4e-headers--styled-text
+                       role message "Text"))
+                (face (get-text-property 0 'face text)))
+           (should (equal (face-attribute face :foreground
+                                          frame t)
+                          (if unread "blue" "red")))
+           (should (eq (face-attribute face :weight frame t)
+                       (if unread 'bold 'normal)))
+           (should (eq (face-attribute face :slant frame t)
+                       (if (eq role 'contact)
+                           'italic 'normal)))))))))
 
 (ert-deftest
     tessera-mu4e-headers-faces-thread-separates-aggregate-state ()

@@ -4,7 +4,7 @@
 
 ;; Author: Bingshan Chang <chang@bingshan.org>
 ;; Maintainer: Bingshan Chang <chang@bingshan.org>
-;; Keywords: convenience, news
+;; Keywords: convenience, mail, news
 
 ;; This file is not part of GNU Emacs.
 
@@ -20,7 +20,6 @@
 
 ;; You should have received a copy of the GNU General Public License
 ;; along with this file.  If not, see <https://www.gnu.org/licenses/>.
-
 
 ;;; Commentary:
 
@@ -52,16 +51,14 @@
 (declare-function mu4e-mark-at-point "mu4e-mark")
 (declare-function mu4e~headers-apply-flags "mu4e-headers")
 (declare-function mu4e~headers-thread-root-p "mu4e-headers")
+(declare-function mu4e~headers-view-win-p "mu4e-headers")
 (declare-function mu4e-get-headers-buffer "mu4e-window")
-(declare-function mu4e-select-other-view "mu4e-helpers")
 (declare-function mu4e-headers-view-message "mu4e-headers")
 (declare-function mu4e-thread-next "mu4e-thread")
 (declare-function mu4e~headers-docid-at-point "mu4e-headers")
 (declare-function mu4e~headers-goto-docid "mu4e-headers")
 (declare-function mu4e~headers-field-for-docid "mu4e-headers")
-(declare-function mu4e-headers-find-if "mu4e-headers")
 (declare-function mu4e-headers-find-if-next "mu4e-headers")
-(declare-function mu4e-thread-message-folded-p "mu4e-thread")
 
 (defvar mu4e-index-update-status)
 (defvar mu4e--server-indexing)
@@ -349,6 +346,8 @@ single-line text with optional face, help and keymap properties."
 The function receives a `tessera-header-line-context'.  It must
 return an absolute Emacs time value or nil, without scheduling work."
   :type '(choice (const nil) function)
+  :initialize #'custom-initialize-default
+  :set #'tessera--set-header-line-option
   :group 'tessera-mu4e-headers)
 
 ;;;; Faces
@@ -499,8 +498,8 @@ These flags follow `mu4e-headers-visible-flags'.")
   "Whether native edits require another render.")
 (defvar-local tessera-mu4e-headers--appearance nil
   "Last rendered appearance settings.")
-(defvar-local tessera-mu4e-headers--leading-width 0
-  "Common icon prefix width for the current result set.")
+(defvar-local tessera-mu4e-headers--leading-width 8
+  "Shared leading width for thread counts and four status slots.")
 (defvar-local tessera-mu4e-headers--saved-settings nil
   "Snapshot of layout and logical navigation settings.")
 (defvar-local tessera-mu4e-headers--saved-hl-line nil
@@ -509,8 +508,8 @@ These flags follow `mu4e-headers-visible-flags'.")
 (defvar tessera-mu4e-headers--moving nil
   "Non-nil while an outer native header move is in progress.")
 
-(defvar tessera-mu4e-headers--bulk-deactivating nil
-  "Non-nil while the global mode disables all Headers buffers.")
+(defvar tessera-mu4e-headers--navigation-users nil
+  "Live mu4e headers buffers using shared navigation integration.")
 
 ;;;; Message metadata
 
@@ -538,38 +537,48 @@ fresh list without changing MESSAGE.  No Tessera mode is needed."
     (gethash (plist-get message :docid)
              tessera-mu4e-headers--threads)))
 
+(defun tessera-mu4e-headers--thread-leading-width (_context)
+  "Return the leading width for the current headers thread view."
+  tessera-mu4e-headers--leading-width)
+
 (defun tessera-mu4e-headers--build-threads ()
   "Build contexts using native root boundaries and display levels.
 The first hidden row represents the visible native fold summary
 for padding purposes.  Threading follows `mu4e-search-threads'."
   (let (entries stack representative)
     (when mu4e-search-threads
-      (save-excursion
-        (goto-char (point-min))
-        (while (< (point) (point-max))
-          (when-let* ((message (get-text-property (point) 'msg))
-                      (id (plist-get message :docid))
-                      ;; The footer may inherit the preceding msg.
-                      (_ (looking-at
-                          (regexp-quote mu4e~headers-docid-pre))))
-            (let* ((meta (plist-get message :meta))
-                   (level (or (plist-get meta :level) 0))
-                   (fold (tessera-mu4e-thread-fold-at (point))))
-              (when (or (= level 0) (null representative)
-                        (mu4e~headers-thread-root-p message))
-                (setq representative nil stack nil))
-              (while (and stack (>= (caar stack) level))
-                (pop stack))
-              (push (list id (or (cdar stack) representative)
-                          (tessera-mu4e-headers--unread-p message)
-                          (or (null fold)
-                              (= (point) (overlay-start fold))))
-                    entries)
-              (unless representative (setq representative id))
-              (push (cons level id) stack)))
-          (forward-line 1))))
-    (setq tessera-mu4e-headers--threads
-          (tessera-thread-build-contexts (nreverse entries)))))
+      (let ((docid-pre (regexp-quote mu4e~headers-docid-pre)))
+        (save-excursion
+          (goto-char (point-min))
+          (while (< (point) (point-max))
+            (when-let* ((message (get-text-property (point) 'msg))
+                        (id (plist-get message :docid))
+                        ;; The footer may inherit the preceding msg.
+                        (_ (looking-at-p docid-pre)))
+              (let* ((meta (plist-get message :meta))
+                     (level (or (plist-get meta :level) 0))
+                     (fold (tessera-mu4e-thread-fold-at (point))))
+                (when (or (= level 0) (null representative)
+                          (mu4e~headers-thread-root-p message))
+                  (setq representative nil stack nil))
+                (while (and stack (>= (caar stack) level))
+                  (pop stack))
+                (push (list id (or (cdar stack) representative)
+                            (tessera-mu4e-headers--unread-p message)
+                            (or (null fold)
+                                (= (point) (overlay-start fold))))
+                      entries)
+                (unless representative (setq representative id))
+                (push (cons level id) stack)))
+            (forward-line 1)))))
+    (let ((contexts (tessera-thread-build-contexts
+                     (nreverse entries))))
+      (setq tessera-mu4e-headers--threads contexts
+            tessera-mu4e-headers--leading-width
+            (tessera--thread-leading-width
+             contexts 8
+             'tessera-mu4e-headers-thread-count-face
+             'tessera-mu4e-headers-thread-unread-count-face)))))
 
 (defun tessera-mu4e-headers--context (object buffer window)
   "Build a context for native OBJECT in BUFFER and WINDOW."
@@ -584,21 +593,13 @@ for padding purposes.  Threading follows `mu4e-search-threads'."
 
 (defun tessera-mu4e-headers--month-enabled-p ()
   "Return the effective mu4e month grouping setting."
-  (if (eq tessera-mu4e-headers-month-grouping 'inherit)
-      tessera-month-grouping
-    tessera-mu4e-headers-month-grouping))
+  (tessera--month-resolve-enabled
+   tessera-mu4e-headers-month-grouping))
 
 (defun tessera-mu4e-headers--month-thread-date ()
   "Return the effective mu4e thread date policy."
-  (pcase tessera-mu4e-headers-month-thread-date
-    ('latest 'latest)
-    ('inherit
-     (if (memq tessera-month-thread-date '(latest root))
-         'latest
-       (error "Unsupported global month thread date: %S"
-              tessera-month-thread-date)))
-    (value
-     (error "Unsupported mu4e month thread date: %S" value))))
+  (tessera--month-resolve-thread-date
+   tessera-mu4e-headers-month-thread-date nil))
 
 (defun tessera-mu4e-headers--month-date (context)
   "Return CONTEXT's native date, excluding mu4e's no-date marker."
@@ -627,9 +628,17 @@ for padding purposes.  Threading follows `mu4e-search-threads'."
   (let ((docid
          (plist-get (tessera-entry-context-object context) :docid)))
     (when (mu4e~headers-goto-docid docid)
-      (tessera-mu4e-headers--position-point)
+      (while (and-let* ((fold (tessera-mu4e-thread-fold-at (point)))
+                        (start (overlay-start fold))
+                        ((> start (point-min))))
+               (goto-char (1- start))
+               (beginning-of-line)
+               t))
+      (tessera-mu4e-headers--position-point (current-buffer))
       (when (and mu4e-headers-open-after-move
-                 (window-live-p mu4e~headers-view-win))
+                 (if (fboundp 'mu4e~headers-view-win-p)
+                     (mu4e~headers-view-win-p)
+                   (window-live-p mu4e~headers-view-win)))
         (mu4e-headers-view-message))
       t)))
 
@@ -680,10 +689,9 @@ aggregate unread state, while contacts retain native message state."
   (when (hash-table-p mu4e--mark-map)
     (gethash (plist-get message :docid) mu4e--mark-map)))
 
-(defun tessera-mu4e-headers--states (slot context)
-  "Return active states of SLOT in CONTEXT, ordered by priority."
-  (let* ((message (tessera-entry-context-object context))
-         (flags (plist-get message :flags))
+(defun tessera-mu4e-headers--states (slot message)
+  "Return active states of SLOT for native MESSAGE, by priority."
+  (let* ((flags (plist-get message :flags))
          (priority (plist-get message :priority))
          (optional
           (cl-remove-if-not
@@ -709,33 +717,28 @@ aggregate unread state, while contacts retain native message state."
 
 (defun tessera-mu4e-headers--state (slot context)
   "Select the highest-priority state of SLOT in CONTEXT."
-  (car (tessera-mu4e-headers--states slot context)))
+  (car (tessera-mu4e-headers--states
+        slot (tessera-entry-context-object context))))
 
 (defun tessera-mu4e-headers--help
     (slot label window object position)
   "Describe SLOT at POSITION in OBJECT or WINDOW, defaulting to LABEL.
 Include all active states hidden by the selected icon, respecting
 visibility settings.  Pending operations also show their target."
-  (let ((buffer (if (bufferp object) object
-                  (and (window-live-p window)
-                       (window-buffer window)))))
-    (if (and (buffer-live-p buffer)
-             (integer-or-marker-p position))
+  (let ((buffer (tessera--help-echo-buffer window object)))
+    (if (and buffer (integer-or-marker-p position))
         (with-current-buffer buffer
           (if-let* ((message (get-text-property position 'msg)))
               (if (eq slot 'operation)
                   (let ((mark (tessera-mu4e-headers--mark message)))
                     (if (cdr mark)
                         (format "%s: %s" label (cdr mark)) label))
-                (mapconcat
-                 (lambda (state)
-                   (cadr (assq state
-                               (alist-get
-                                slot tessera-mu4e-headers--states))))
-                 (tessera-mu4e-headers--states
-                  slot (tessera-mu4e-headers--context
-                        message buffer window))
-                 "; "))
+                (let ((labels (alist-get
+                               slot tessera-mu4e-headers--states)))
+                  (mapconcat
+                   (lambda (state) (cadr (assq state labels)))
+                   (tessera-mu4e-headers--states slot message)
+                   "; ")))
             label))
       label)))
 
@@ -770,23 +773,49 @@ visibility settings.  Pending operations also show their target."
               (nth 1 spec))))
     (cdr (assq name tessera-mu4e-headers--states)))))
 
+(defun tessera-mu4e-headers--contact-label (contact &optional full)
+  "Return a display string for native mu4e CONTACT.
+Include both name and address when FULL is non-nil."
+  (let* ((raw-name (plist-get contact :name))
+         (raw-email (plist-get contact :email))
+         (name (and (stringp raw-name)
+                    (not (string-empty-p raw-name))
+                    raw-name))
+         (email (and (stringp raw-email)
+                     (not (string-empty-p raw-email))
+                     raw-email)))
+    (cond
+     ((and full name email) (format "%s <%s>" name email))
+     (full (or email name "?"))
+     (t (or name email "?")))))
+
 (defun tessera-mu4e-headers--contact (message)
   "Return sender names for MESSAGE, falling back to email addresses."
-  (let ((contacts (plist-get message :from)))
-    (if contacts
-        (mapconcat
-         (lambda (contact)
-           (let ((name (plist-get contact :name)))
-             (or (and name (not (string-empty-p name)) name)
-                 (plist-get contact :email) "?")))
-         contacts ", ")
-      "?")))
+  (if-let* ((contacts (plist-get message :from)))
+      (mapconcat #'tessera-mu4e-headers--contact-label contacts ", ")
+    "?"))
+
+(defun tessera-mu4e-headers--format-contacts (contacts)
+  "Format native mu4e CONTACTS as a comma-separated string."
+  (mapconcat
+   (lambda (contact)
+     (tessera-mu4e-headers--contact-label contact t))
+   contacts ", "))
+
+(defun tessera-mu4e-headers--contact-help (message)
+  "Format sender and recipient tooltip text for native MESSAGE."
+  (let ((from (plist-get message :from))
+        (to (plist-get message :to)))
+    (concat
+     "From: "
+     (if from (tessera-mu4e-headers--format-contacts from) "?")
+     (when to
+       (concat "\nTo: "
+               (tessera-mu4e-headers--format-contacts to))))))
 
 (defun tessera-mu4e-headers--overflow-help (window object position)
   "Describe the clipped message at POSITION in OBJECT or WINDOW."
-  (when-let* ((buffer (if (bufferp object) object
-                        (and (window-live-p window)
-                             (window-buffer window)))))
+  (when-let* ((buffer (tessera--help-echo-buffer window object)))
     (with-current-buffer buffer
       (when-let* ((message (get-text-property position 'msg))
                   (node
@@ -795,16 +824,13 @@ visibility settings.  Pending operations also show their target."
                (from (and parent
                           (mu4e~headers-field-for-docid
                            parent :from))))
-          (format
-           "%s\n%s\nDepth: %d\nReply to: %s"
+          (tessera--thread-overflow-help
+           node
            (tessera-mu4e-headers--contact message)
            (plist-get message :subject)
-           (length (tessera--thread-path-tail node))
-           (if from
-               (format "%s (#%s)"
-                       (tessera-mu4e-headers--contact
-                        (list :from from)) parent)
-             (or parent "Root"))))))))
+           (and from
+                (tessera-mu4e-headers--contact
+                 (list :from from)))))))))
 
 (defun tessera-mu4e-headers--field (role context)
   "Return a native message element for ROLE in CONTEXT."
@@ -812,52 +838,53 @@ visibility settings.  Pending operations also show their target."
          (thread (tessera-entry-context-thread context)))
     (pcase role
       ('thread-tree
-       (let* ((window (tessera-entry-context-window context))
-              ;; Bound hidden buffers by the selected window's width.
-              (width (window-body-width window))
-              (text (tessera-thread-prefix context width)))
-         (when text
-           (propertize text 'tessera--overflow-help
-                       #'tessera-mu4e-headers--overflow-help))))
+       (tessera--thread-tree-segment
+        context #'tessera-mu4e-headers--overflow-help))
       ('thread-count
-       (when-let* ((text (tessera-thread-count context)))
-         (propertize
-          text 'mouse-face 'tessera-entry-hover-face
-          'face (if (> (tessera-thread-context-unread thread) 0)
-                    'tessera-mu4e-headers-thread-unread-count-face
-                  'tessera-mu4e-headers-thread-count-face))))
+       (tessera-thread-count
+        context
+        'tessera-mu4e-headers-thread-count-face
+        'tessera-mu4e-headers-thread-unread-count-face))
       ('labels
-       (mapconcat
-        (lambda (label)
-          (propertize
-           (tessera-mu4e-headers--styled-text 'label message label)
-           'help-echo
-           (format "%s (%s)" label
-                   (string-join
-                    (append
-                     (when (member label (plist-get message :labels))
-                       '("label"))
-                     (when (member label (plist-get message :tags))
-                       '("tag"))) ", "))
-           'mouse-face 'tessera-entry-hover-face))
-        (tessera-mu4e-headers-labels message)
-        (propertize "," 'face 'default 'mouse-face 'default)))
+       (when-let* ((labels (tessera-mu4e-headers-labels message)))
+         (mapconcat
+          (lambda (label)
+            (propertize
+             (tessera-mu4e-headers--styled-text 'label message label)
+             'help-echo
+             (format "%s (%s)" label
+                     (string-join
+                      (append
+                       (when (member label
+                                     (plist-get message :labels))
+                         '("label"))
+                       (when (member label (plist-get message :tags))
+                         '("tag")))
+                      ", "))))
+          labels
+          (propertize "," 'face 'default 'mouse-face 'default))))
       ('target
        (let ((mark (tessera-mu4e-headers--mark message)))
          (when (and mu4e-headers-show-target (cdr mark))
-           (let ((indicator
-                  (tessera-glyph-render
-                   (tessera-glyph-resolve
-                    'target tessera-mu4e-headers--glyph-defaults
-                    tessera-mu4e-headers-glyphs) context)))
+           (let* ((raw (cdr mark))
+                  (target
+                   (replace-regexp-in-string
+                    "[[:cntrl:]]+" " "
+                    (if (stringp raw) raw (format "%S" raw))))
+                  (indicator
+                   (tessera-glyph-render
+                    (tessera-glyph-resolve
+                     'target tessera-mu4e-headers--glyph-defaults
+                     tessera-mu4e-headers-glyphs) context)))
              (concat
               (unless (string-empty-p indicator)
-                (concat indicator (propertize " " 'face 'default)))
-              (propertize (cdr mark)
+                (concat indicator
+                        (propertize " " 'face 'default
+                                    'mouse-face 'default)))
+              (propertize target
                           'face 'tessera-mu4e-headers-operation-face
                           'help-echo
-                          (format "%s: %s" (car mark) (cdr mark))
-                          'mouse-face 'tessera-entry-hover-face))))))
+                          (format "%s: %s" (car mark) target)))))))
       (_
        (let* ((text
                (pcase role
@@ -873,28 +900,13 @@ visibility settings.  Pending operations also show their target."
                       (mu4e~headers-human-date message)
                     "None"))))
               (help (if (eq role 'contact)
-                        (format "From: %S\nTo: %S"
-                                (plist-get message :from)
-                                (plist-get message :to))
+                        (tessera-mu4e-headers--contact-help message)
                       text)))
          (propertize (tessera-mu4e-headers--styled-text
                       role message text thread)
-                     'help-echo help
-                     'mouse-face 'tessera-entry-hover-face))))))
+                     'help-echo help))))))
 
 ;;;; Layout registration
-
-(defun tessera-mu4e-headers--prefix (kind extra)
-  "Return semantic slots for KIND and EXTRA line."
-  (cond
-   ((eq kind 'thread) '(priority operation secondary status))
-   ((eq kind 'single-line) '(operation priority secondary status))
-   (extra '(priority secondary))
-   (t '(operation status))))
-
-(defun tessera-mu4e-headers--width (_context)
-  "Return the common prefix width for the current result set."
-  tessera-mu4e-headers--leading-width)
 
 (defun tessera-mu4e-headers--register ()
   "Register the native mu4e headers backend."
@@ -936,7 +948,8 @@ visibility settings.  Pending operations also show their target."
                (tessera-mu4e-headers--slot (car spec)))
              tessera-mu4e-headers--states)
      :thread-layout
-     (let ((leading (tessera-mu4e-headers--prefix 'thread nil))
+     (let ((leading '(priority operation secondary status))
+           (width #'tessera-mu4e-headers--thread-leading-width)
            (left (list 'thread-tree
                        '(contact :grow t
                                  :min-width 4
@@ -948,7 +961,7 @@ visibility settings.  Pending operations also show their target."
         :head
         (make-tessera-entry-layout
          :glyph-slots-align 'right
-         :leading-width #'tessera-mu4e-headers--width
+         :leading-width width
          :main-leading-segments '(thread-count)
          :main-left-segments (list subject)
          :extra-glyph-slots leading
@@ -957,7 +970,7 @@ visibility settings.  Pending operations also show their target."
         :child
         (make-tessera-entry-layout
          :glyph-slots-align 'right
-         :leading-width #'tessera-mu4e-headers--width
+         :leading-width width
          :main-glyph-slots leading
          :main-left-segments left
          :main-right-segments right)))
@@ -966,9 +979,8 @@ visibility settings.  Pending operations also show their target."
       (cons 'single-line
             (make-tessera-entry-layout
              :glyph-slots-align 'right
-             :leading-width #'tessera-mu4e-headers--width
              :main-glyph-slots
-             (tessera-mu4e-headers--prefix 'single-line nil)
+             '(operation priority secondary status)
              :main-left-segments (list entry-subject target content)
              :main-right-segments
              (list labels '(contact :max-width 20
@@ -977,11 +989,8 @@ visibility settings.  Pending operations also show their target."
       (cons 'two-line
             (make-tessera-entry-layout
              :glyph-slots-align 'right
-             :leading-width #'tessera-mu4e-headers--width
-             :main-glyph-slots
-             (tessera-mu4e-headers--prefix 'two-line nil)
-             :extra-glyph-slots
-             (tessera-mu4e-headers--prefix 'two-line t)
+             :main-glyph-slots '(operation status)
+             :extra-glyph-slots '(priority secondary)
              :main-left-segments (list entry-subject target)
              :main-right-segments (list labels)
              :extra-left-segments
@@ -991,43 +1000,24 @@ visibility settings.  Pending operations also show their target."
 
 ;;;; Native row synchronization
 
-(defun tessera-mu4e-headers--body-start ()
-  "Return the native body start on this logical line, or nil."
+(defun tessera-mu4e-headers--body-start (&optional docid-pre)
+  "Return the native body start on this logical line, or nil.
+Optional DOCID-PRE is a pre-quoted `mu4e~headers-docid-pre' regexp."
   (save-excursion
     (goto-char (line-beginning-position))
-    (when (and (looking-at (regexp-quote mu4e~headers-docid-pre))
+    (when (and (looking-at-p
+                (or docid-pre (regexp-quote mu4e~headers-docid-pre)))
                (search-forward mu4e~headers-docid-post
                                (line-end-position) t))
       (+ (point) mu4e--mark-fringe-len))))
 
-(defun tessera-mu4e-headers--measure ()
-  "Measure registered semantic slots, enlarged for thread counts."
-  (let ((width 0)
-        (kind (if mu4e-search-threads 'thread tessera-entry-layout))
-        (slots (tessera--entry-backend-glyph-slots
-                (tessera--find-entry-backend 'mu4e-headers))))
-    (dolist (extra (if (eq kind 'two-line) '(nil t) '(nil)))
-      (setq width
-            (max width
-                 (cl-loop
-                  for name in
-                  (tessera-mu4e-headers--prefix kind extra)
-                  sum (tessera-glyph-slot-width
-                       (cl-find name slots
-                                :key #'tessera-glyph-slot-name))))))
-    (if mu4e-search-threads
-        (tessera--thread-leading-width
-         tessera-mu4e-headers--threads width
-         'tessera-mu4e-headers-thread-count-face
-         'tessera-mu4e-headers-thread-unread-count-face)
-      width)))
-
 (defun tessera-mu4e-headers--sync-line
-    (native &optional force thread-paths)
+    (native &optional force thread-paths docid-pre)
   "Render the changed row, or restore it when NATIVE is non-nil.
 FORCE also redraws rows whose message and thread state are unchanged.
-THREAD-PATHS caches shared ancestor comparisons for this update."
-  (when-let* ((body (tessera-mu4e-headers--body-start)))
+THREAD-PATHS caches shared ancestor comparisons for this update.
+Optional DOCID-PRE is a pre-quoted `mu4e~headers-docid-pre' regexp."
+  (when-let* ((body (tessera-mu4e-headers--body-start docid-pre)))
     (let* ((start (line-beginning-position))
            (end (line-end-position))
            (fringe (- body mu4e--mark-fringe-len))
@@ -1039,60 +1029,68 @@ THREAD-PATHS caches shared ancestor comparisons for this update."
                      (tessera-mu4e-headers--thread-context message)))
            (state (unless native
                     (list message (tessera-mu4e-headers--mark message)
-                          (tessera-thread-context-key thread)))))
-      (when (if native saved
+                          (tessera-thread-context-key thread))))
+           (redraw
+            (if native saved
               (or force (not saved)
                   ;; Reapplying a mark replaces its hidden text too.
                   (not (equal (get-text-property fringe 'display) ""))
-                  (not (equal (butlast state) (butlast previous)))
+                  (not (equal (car state) (car previous)))
+                  (not (equal (cadr state) (cadr previous)))
                   (not (tessera-thread-context-key-equal-p
                         (nth 2 previous) (nth 2 state)
-                        thread-paths))))
-        ;; Native mark edits can move old padding into the fringe.
-        ;; Clear the whole row so no clipped decoration survives.
-        (tessera-entry-clear-layout start (1+ end))
-        (remove-overlays start (1+ end) 'mu4e-mark t)
-        (delete-region body end)
-        (goto-char body)
-        (if native
-            (progn
-              (insert original)
-              (remove-text-properties
-               start (1+ (point))
-               '( tessera-mu4e-native nil
-                  tessera-mu4e-state nil
-                  tessera--entry-layout nil
-                  tessera--layout-overlay nil))
-              (remove-text-properties fringe body '(display nil)))
-          (let ((text (tessera-entry-render 'mu4e-headers message)))
-            (put-text-property 0 (length text)
-                               'tessera-mu4e-native original text)
-            (put-text-property 0 (length text) 'tessera-mu4e-state
-                               (list (copy-tree (car state))
-                                     (copy-tree (cadr state))
-                                     (caddr state))
-                               text)
-            (insert text)
-            (put-text-property
-             start body 'tessera--entry-layout
-             (get-text-property body 'tessera--entry-layout))
-            (put-text-property fringe body 'display "")))
-        (add-text-properties
-         start (1+ (point))
-         (list 'docid (plist-get message :docid) 'msg message))
-        (when native
-          (when-let* ((mark (tessera-mu4e-headers--mark message)))
-            (goto-char start)
-            (mu4e-mark-at-point (car mark) (cdr mark)))))
+                        thread-paths))))))
+      (if redraw
+          (progn
+            ;; Native mark edits can move old padding into the fringe.
+            ;; Clear the whole row so no clipped decoration survives.
+            (tessera-entry-clear-layout start (1+ end))
+            (remove-overlays start (1+ end) 'mu4e-mark t)
+            (delete-region body end)
+            (goto-char body)
+            (if native
+                (progn
+                  (insert original)
+                  (remove-text-properties
+                   start (1+ (point))
+                   '( tessera-mu4e-native nil
+                      tessera-mu4e-state nil
+                      tessera--entry-layout nil
+                      tessera--layout-overlay nil))
+                  (remove-text-properties fringe body '(display nil)))
+              (let ((text
+                     (tessera-entry-render 'mu4e-headers message)))
+                (when (> (length text) 0)
+                  (add-text-properties
+                   0 1
+                   (list 'tessera-mu4e-native original
+                         'tessera-mu4e-state
+                         (list (copy-tree (car state))
+                               (copy-tree (cadr state))
+                               (caddr state)))
+                   text))
+                (insert text)
+                (put-text-property
+                 start body 'tessera--entry-layout
+                 (get-text-property body 'tessera--entry-layout))
+                (put-text-property fringe body 'display "")))
+            (add-text-properties
+             start (1+ (point))
+             (list 'docid (plist-get message :docid) 'msg message))
+            (when native
+              (when-let* ((mark (tessera-mu4e-headers--mark message)))
+                (goto-char start)
+                (mu4e-mark-at-point (car mark) (cdr mark)))))
+        (unless native
+          ;; Even unchanged rows must share this generation's paths.
+          ;; Only native messages and marks need mutable-data copies.
+          (when previous
+            (setf (nth 2 previous) (nth 2 state)))
+          (when-let*
+              ((context
+                (get-text-property body 'tessera-entry-context)))
+            (setf (tessera-entry-context-thread context) thread))))
       (unless native
-        ;; Even unchanged rows must share this generation's paths.
-        ;; Only native messages and marks need mutable-data copies.
-        (when-let* ((snapshot
-                     (get-text-property body 'tessera-mu4e-state)))
-          (setf (nth 2 snapshot) (nth 2 state)))
-        (when-let* ((context
-                     (get-text-property body 'tessera-entry-context)))
-          (setf (tessera-entry-context-thread context) thread))
         (if (and mu4e-search-threads
                  (tessera-mu4e-thread-fold-at start))
             (when (tessera-entry-layout-applied-p body)
@@ -1118,67 +1116,57 @@ THREAD-PATHS caches shared ancestor comparisons for this update."
 (defun tessera-mu4e-headers--sync (native &optional force)
   "Synchronize the result buffer, using NATIVE presentation if set.
 FORCE also redraws unchanged messages after presentation changes."
-  (let ((positions (tessera--entry-save-positions))
-        (tessera-mu4e-headers--updating t)
-        (thread-paths (make-hash-table :test #'eq))
-        (inhibit-read-only t)
-        (inhibit-modification-hooks t))
-    (unwind-protect
-        (progn
-          (widen)
-          (tessera--month-clear-display)
-          (tessera-entry-clear-current)
-          (when native (tessera-entry-clear-layout))
-          (remove-overlays nil nil 'tessera-mu4e-footer t)
-          (unless native
-            (tessera-mu4e-headers--build-threads)
-            (let ((width (tessera-mu4e-headers--measure)))
-              (unless (= width tessera-mu4e-headers--leading-width)
-                (setq force t))
-              (setq tessera-mu4e-headers--leading-width width)))
-          (goto-char (point-min))
-          (while (< (point) (point-max))
-            (tessera-mu4e-headers--sync-line
-             native force thread-paths)
-            (forward-line 1))
-          (when tessera-mu4e-headers--active
-            (if mu4e-search-threads
-                (tessera-mu4e-thread-pad-folds
-                 tessera-mu4e-headers--threads)
-              (remove-overlays nil nil
-                               'tessera-mu4e-fold-padding t))
-            (tessera-mu4e-headers--hide-footer)))
-      (tessera--entry-restore-positions positions))
-    (when (and tessera-mu4e-headers--active (not native))
-      (tessera-month-sync))))
+  (save-match-data
+    (let ((positions (tessera-entry-save-positions))
+          (docid-pre (regexp-quote mu4e~headers-docid-pre))
+          (tessera-mu4e-headers--updating t)
+          (thread-paths (make-hash-table :test #'eq))
+          (inhibit-read-only t)
+          (inhibit-modification-hooks t))
+      (unwind-protect
+          (progn
+            (widen)
+            (tessera--month-clear-display)
+            (tessera-entry-clear-current)
+            (when native (tessera-entry-clear-layout))
+            (remove-overlays nil nil 'tessera-mu4e-footer t)
+            (unless native
+              (let ((previous tessera-mu4e-headers--leading-width))
+                (tessera-mu4e-headers--build-threads)
+                (unless (= tessera-mu4e-headers--leading-width
+                           previous)
+                  (setq force t))))
+            (goto-char (point-min))
+            (while (< (point) (point-max))
+              (tessera-mu4e-headers--sync-line
+               native force thread-paths docid-pre)
+              (forward-line 1))
+            (when (and tessera-mu4e-headers--active (not native))
+              (if mu4e-search-threads
+                  (tessera-mu4e-thread-pad-folds
+                   tessera-mu4e-headers--threads)
+                (remove-overlays nil nil
+                                 'tessera-mu4e-fold-padding t))
+              (tessera-mu4e-headers--hide-footer)))
+        (tessera-entry-restore-positions positions))
+      (when (and tessera-mu4e-headers--active (not native))
+        (tessera-month-sync)))))
 
-(defun tessera-mu4e-headers--appearance ()
-  "Return native and shared options affecting the presentation."
-  (list (when-let* ((window (get-buffer-window (current-buffer))))
-          (window-body-width window))
-        mu4e-search-threads
-        tessera-thread-outer-top-padding
-        tessera-thread-outer-bottom-padding
-        tessera-thread-inner-top-padding
-        tessera-thread-inner-bottom-padding
-        mu4e-headers-visible-flags
-        mu4e-headers-show-target
-        mu4e-headers-date-format mu4e-headers-time-format
-        custom-enabled-themes tessera-entry-layout
-        (copy-tree face-remapping-alist)
-        tessera-glyph-style tessera-glyph-color
-        tessera-safe-gap tessera-entry-left-padding
-        tessera-entry-right-padding tessera-entry-top-padding
-        tessera-entry-bottom-padding tessera-entry-segment-gap
-        tessera-flex-gap-min-width
-        (tessera-mu4e-headers--month-enabled-p)
-        (tessera-mu4e-headers--month-thread-date)
-        tessera-month-glyphs))
+(defun tessera-mu4e-headers--appearance (&optional copy)
+  "Return native and shared options affecting the presentation.
+Copy mutable settings when COPY is non-nil."
+  (cons (tessera--entry-appearance t t copy)
+        (list mu4e-search-threads
+              mu4e-headers-visible-flags
+              mu4e-headers-show-target
+              mu4e-headers-date-format
+              mu4e-headers-time-format
+              (tessera-mu4e-headers--month-enabled-p)
+              (tessera-mu4e-headers--month-thread-date))))
 
 (defun tessera-mu4e-headers--changed (&rest _arguments)
   "Record native buffer changes without reacting to our own edits."
   (unless tessera-mu4e-headers--updating
-    (tessera-mu4e-thread-invalidate)
     (setq tessera-mu4e-headers--dirty t)))
 
 (defun tessera-mu4e-headers--refresh (&optional _window)
@@ -1190,13 +1178,13 @@ FORCE also redraws unchanged messages after presentation changes."
     (setq-local tessera--month-thread-date
                 (tessera-mu4e-headers--month-thread-date))
     (let* ((tessera-mu4e-headers--updating t)
-           (appearance (tessera-mu4e-headers--appearance))
-           (force (not (equal appearance
+           (force (not (equal (tessera-mu4e-headers--appearance)
                               tessera-mu4e-headers--appearance))))
       (when (or tessera-mu4e-headers--dirty force)
         (tessera-mu4e-headers--sync nil force)
         (setq tessera-mu4e-headers--dirty nil
-              tessera-mu4e-headers--appearance appearance))
+              tessera-mu4e-headers--appearance
+              (tessera-mu4e-headers--appearance t)))
       (tessera--header-line-prepare)
       (tessera-month-reveal-point)
       (if (tessera-mu4e-thread-fold-at (point))
@@ -1208,6 +1196,7 @@ FORCE also redraws unchanged messages after presentation changes."
 (defun tessera-mu4e-headers--header-line-state ()
   "Count distinct messages, excluding inherited footer properties."
   (let ((messages (make-hash-table :test #'eql))
+        (docid-pre (regexp-quote mu4e~headers-docid-pre))
         (unread 0))
     (save-excursion
       (save-restriction
@@ -1216,8 +1205,7 @@ FORCE also redraws unchanged messages after presentation changes."
         (while (< (point) (point-max))
           (when-let* ((message (get-text-property (point) 'msg))
                       (id (plist-get message :docid))
-                      (_ (looking-at
-                          (regexp-quote mu4e~headers-docid-pre))))
+                      (_ (looking-at-p docid-pre)))
             (unless (gethash id messages)
               (puthash id t messages)
               (when (tessera-mu4e-headers--unread-p message)
@@ -1270,21 +1258,14 @@ FORCE also redraws unchanged messages after presentation changes."
 
 (defun tessera-mu4e-headers--header-line-notify (&rest _ignored)
   "Redraw update and context information without recounting messages."
-  (dolist (buffer tessera--header-line-buffers)
-    (when (buffer-live-p buffer)
-      (with-current-buffer buffer
-        (when (and (eq tessera--header-line-view 'mu4e-headers)
-                   tessera-mu4e-headers--active
-                   tessera-header-line-enabled)
-          (force-mode-line-update))))))
+  (tessera--header-line-notify 'mu4e-headers))
 
 (defun tessera-mu4e-headers--header-line-changed (&rest _ignored)
   "Invalidate counts and query data in the affected headers buffer."
-  (when-let* ((buffer (mu4e-get-headers-buffer)))
+  (when-let* ((buffer (tessera-mu4e-headers--active-buffer)))
     (with-current-buffer buffer
-      (when tessera-mu4e-headers--active
-        (tessera--header-line-changed)
-        (force-mode-line-update)))))
+      (tessera--header-line-changed)
+      (force-mode-line-update))))
 
 (defun tessera-mu4e-headers--header-line-track (enable)
   "Observe native updates and context changes when ENABLE is non-nil."
@@ -1312,21 +1293,35 @@ FORCE also redraws unchanged messages after presentation changes."
 
 ;;;; Native navigation
 
-(defun tessera-mu4e-headers--position-point ()
+(defun tessera-mu4e-headers--active-buffer ()
+  "Return the live mu4e headers buffer when its adapter is active."
+  (when-let* ((buffer (tessera--live-buffer
+                       (mu4e-get-headers-buffer))))
+    (and (buffer-local-value 'tessera-mu4e-headers--active buffer)
+         buffer)))
+
+(defun tessera-mu4e-headers--position-point
+    (&optional buffer no-refresh)
   "Place point at the selected message's layout anchor.
 Use the subject in flat layouts and the contact in thread layouts.
-Resolve the related headers buffer when called from a message view
-or a native search hook.  Preserve folded rows and native selection."
-  (when-let* ((buffer (mu4e-get-headers-buffer)))
+Resolve the related headers buffer when BUFFER is nil, such as from
+a message view or a native search hook.  Skip refreshing when
+NO-REFRESH is non-nil.  Preserve folded rows and native selection."
+  (when-let* ((buffer
+               (if buffer
+                   (and (tessera--live-buffer buffer)
+                        (buffer-local-value
+                         'tessera-mu4e-headers--active buffer)
+                        buffer)
+                 (tessera-mu4e-headers--active-buffer))))
     (with-current-buffer buffer
-      (when tessera-mu4e-headers--active
-        (tessera-mu4e-headers--refresh)
-        (tessera-month-reveal-point)
-        (when-let* ((_ (not (tessera-mu4e-thread-fold-at (point))))
-                    (position (tessera-entry-point)))
-          (goto-char position)
-          (dolist (window (get-buffer-window-list buffer nil t))
-            (set-window-point window position)))))))
+      (unless no-refresh
+        (tessera-mu4e-headers--refresh))
+      (when-let* ((_ (not (tessera-mu4e-thread-fold-at (point))))
+                  (position (tessera-entry-point)))
+        (goto-char position)
+        (dolist (window (get-buffer-window-list buffer nil t))
+          (set-window-point window position))))))
 
 (defun tessera-mu4e-headers--moved (result)
   "Normalize a successful native navigation RESULT's layout anchor.
@@ -1337,73 +1332,79 @@ Return RESULT unchanged, including native docids and positions."
 
 (defun tessera-mu4e-headers--visible-target-p (buffer)
   "Return non-nil when BUFFER's selected message is month-visible."
-  (with-current-buffer buffer
-    (or (not tessera--month-enabled)
-        (tessera-month-entry-visible-p
-         (line-beginning-position)))))
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (or (not tessera--month-enabled)
+          (tessera-month-entry-visible-p
+           (line-beginning-position))))))
 
 (defun tessera-mu4e-headers--position-after-move (_result)
   "Normalize the layout anchor after identity-changing navigation."
   (tessera-mu4e-headers--position-point))
-
-(defun tessera-mu4e-headers--folded-month-p (buffer)
-  "Return non-nil when BUFFER contains a folded month."
-  (with-current-buffer buffer
-    (and tessera--month-enabled
-         (cl-some
-          (lambda (group)
-            (gethash (tessera--month-group-key group)
-                     tessera--month-folds))
-          tessera--month-groups))))
 
 (defun tessera-mu4e-headers--move-across-months
     (buffer function arguments)
   "Run native move FUNCTION with ARGUMENTS in BUFFER.
 Search for each next month-visible message before asking FUNCTION
 to finish the native selection and preview behavior."
-  (with-current-buffer buffer
-    (let* ((lines (car arguments))
-           (backward (and (integerp lines) (< lines 0)))
-           (remaining (and (integerp lines) (abs lines))))
-      (if (or (null remaining) (zerop remaining))
-          (apply function arguments)
-        (while (and (> remaining 0)
-                    (mu4e-headers-find-if-next
-                     (lambda (_message)
-                       (not (mu4e-thread-message-folded-p)))
-                     backward))
-          (setq remaining (1- remaining)))
-        (when (zerop remaining)
-          (funcall function 0))))))
+  (let* ((lines (car arguments))
+         (backward (and (integerp lines) (< lines 0)))
+         (remaining (and (integerp lines) (abs lines))))
+    (if (or (null remaining) (zerop remaining))
+        (apply function arguments)
+      (when-let*
+          ((synced
+            (or (eq major-mode 'mu4e-headers-mode)
+                (let ((tessera--month-navigation nil)
+                      (mu4e-headers-open-after-move nil))
+                  (cl-letf (((symbol-function
+                              'mu4e-headers-view-message)
+                             #'ignore)
+                            ((symbol-function
+                              'mu4e~headers-highlight)
+                             #'ignore))
+                    (funcall function 0))))))
+        (with-current-buffer buffer
+          ;; `move-to-column' inside `mu4e~headers-move' can leave a
+          ;; folded-month line; return to the synced message first.
+          (when (and (integerp synced)
+                     (not (eql (mu4e~headers-docid-at-point) synced)))
+            (mu4e~headers-goto-docid synced))
+          (while (and (> remaining 0)
+                      (mu4e-headers-find-if-next
+                       (lambda (_message)
+                         (not (tessera-mu4e-thread-fold-at
+                               (point))))
+                       backward))
+            (setq remaining (1- remaining)))
+          (when (zerop remaining)
+            (funcall function 0)))))))
 
 (defun tessera-mu4e-headers--move (function &rest arguments)
   "Run native move FUNCTION with ARGUMENTS atomically.
 Retain native return values.  A numeric result identifies the
 selected target; otherwise restore point and all headers windows."
-  (let ((buffer (mu4e-get-headers-buffer)))
-    (if (or tessera-mu4e-headers--moving
-            (not (buffer-live-p buffer))
-            (not (buffer-local-value
-                  'tessera-mu4e-headers--active buffer)))
+  (let ((buffer (tessera-mu4e-headers--active-buffer)))
+    (if (or tessera-mu4e-headers--moving (null buffer))
         (apply function arguments)
       (let ((tessera-mu4e-headers--moving t)
-            (tessera--month-navigation t))
-        (if (tessera-mu4e-headers--folded-month-p buffer)
-            (tessera--navigation-call
-             buffer
+            (tessera--month-navigation t)
+            (across-months
+             (and (integerp (car arguments))
+                  (not (zerop (car arguments)))
+                  (tessera--month-any-folded-p buffer))))
+        (tessera--navigation-call
+         buffer
+         (if across-months
              #'tessera-mu4e-headers--move-across-months
+           function)
+         (if across-months
              (list buffer function arguments)
-             (lambda (result)
-               (and (numberp result)
-                    (tessera-mu4e-headers--visible-target-p
-                     buffer)))
-             #'tessera-mu4e-headers--moved)
-          (tessera--navigation-call
-           buffer function arguments
-           (lambda (result)
-             (and (numberp result)
-                  (tessera-mu4e-headers--visible-target-p buffer)))
-           #'tessera-mu4e-headers--moved))))))
+           arguments)
+         (lambda (result)
+           (and (numberp result)
+                (tessera-mu4e-headers--visible-target-p buffer)))
+         #'tessera-mu4e-headers--moved)))))
 
 (defun tessera-mu4e-headers--move-interactively
     (function &rest arguments)
@@ -1418,32 +1419,15 @@ selected target; otherwise restore point and all headers windows."
     (with-current-buffer buffer
       (mu4e~headers-docid-at-point))))
 
-(defun tessera-mu4e-headers--move-to-identity-1
-    (buffer function arguments)
-  "Run FUNCTION with ARGUMENTS for BUFFER by message identity."
-  (let ((before (tessera-mu4e-headers--docid buffer))
-        (tessera-mu4e-headers--moving t)
-        (tessera--month-navigation t))
-    (tessera--navigation-call
-     buffer function arguments
-     (lambda (_result)
-       (and (not (eql before
-                      (tessera-mu4e-headers--docid buffer)))
-            (tessera-mu4e-headers--visible-target-p buffer)))
-     #'tessera-mu4e-headers--position-after-move)))
-
 (defun tessera-mu4e-headers--goto-message-id
     (function &rest arguments)
   "Run message-id FUNCTION with ARGUMENTS atomically.
 An explicit target remains reachable inside a folded month."
-  (let ((buffer (mu4e-get-headers-buffer)))
-    (if (or tessera-mu4e-headers--moving
-            (not (buffer-live-p buffer))
-            (not (buffer-local-value
-                  'tessera-mu4e-headers--active buffer)))
+  (let ((tessera--month-navigation nil)
+        (buffer (tessera-mu4e-headers--active-buffer)))
+    (if (or tessera-mu4e-headers--moving (null buffer))
         (apply function arguments)
-      (let ((tessera-mu4e-headers--moving t)
-            (tessera--month-navigation nil))
+      (let ((tessera-mu4e-headers--moving t))
         (tessera--navigation-call
          buffer function arguments #'numberp
          #'tessera-mu4e-headers--moved)))))
@@ -1456,68 +1440,133 @@ An explicit target remains reachable inside a folded month."
 (defun tessera-mu4e-headers--move-to-identity
     (function &rest arguments)
   "Run identity-changing FUNCTION with ARGUMENTS atomically."
-  (let ((buffer (mu4e-get-headers-buffer)))
+  (let ((buffer (tessera-mu4e-headers--active-buffer)))
     (if (or (not (called-interactively-p 'any))
             tessera-mu4e-headers--moving
-            (not (buffer-live-p buffer))
-            (not (buffer-local-value
-                  'tessera-mu4e-headers--active buffer)))
+            (null buffer))
         (apply function arguments)
-      (tessera-mu4e-headers--move-to-identity-1
-       buffer function arguments))))
+      (let ((before (tessera-mu4e-headers--docid buffer))
+            (tessera-mu4e-headers--moving t)
+            (tessera--month-navigation t))
+        (tessera--navigation-call
+         buffer function arguments
+         (lambda (_result)
+           (and (not (eql before
+                          (tessera-mu4e-headers--docid buffer)))
+                (tessera-mu4e-headers--visible-target-p buffer)))
+         #'tessera-mu4e-headers--position-after-move)))))
+
+(defun tessera-mu4e-headers--fold-move-target (buffer)
+  "Return BUFFER's next thread start if a visible target exists."
+  (with-current-buffer buffer
+    (if (tessera--month-any-folded-p)
+        (when (let ((tessera--month-navigation t))
+                (mu4e-thread-next))
+          (let ((tessera--month-navigation nil))
+            (mu4e-thread-next)))
+      (mu4e-thread-next))))
+
+(defun tessera-mu4e-headers--fold-move-in-headers
+    (buffer function arguments)
+  "Run folding navigation FUNCTION with ARGUMENTS in BUFFER.
+Return (MOVED . RESULT) when a following visible target exists."
+  (let ((before (tessera-mu4e-headers--docid buffer)))
+    (when-let* ((target
+                 (tessera-mu4e-headers--fold-move-target buffer)))
+      (let ((tessera--month-navigation t)
+            result)
+        (cl-letf (((symbol-function 'mu4e-thread-next)
+                   (lambda () target)))
+          (setq result (apply function arguments)))
+        (cons (and (not (eql before
+                             (tessera-mu4e-headers--docid buffer)))
+                   (tessera-mu4e-headers--visible-target-p buffer))
+              result)))))
 
 (defun tessera-mu4e-headers--fold-move-to-identity
     (function &rest arguments)
   "Run folding navigation FUNCTION with ARGUMENTS.
 Do so only when the current thread has a following target."
-  (let ((buffer (mu4e-get-headers-buffer)))
+  (let ((buffer (tessera-mu4e-headers--active-buffer)))
     (if (or (not (called-interactively-p 'any))
             tessera-mu4e-headers--moving
-            (not (buffer-live-p buffer))
-            (not (buffer-local-value
-                  'tessera-mu4e-headers--active buffer)))
+            (null buffer))
         (apply function arguments)
-      (when-let* ((target
-                   (with-current-buffer buffer
-                     (mu4e-thread-next))))
-        (tessera-mu4e-headers--move-to-identity-1
-         buffer
-         (lambda (&rest native-arguments)
-           (cl-letf (((symbol-function 'mu4e-thread-next)
-                      (lambda () target)))
-             (apply function native-arguments)))
-         arguments)))))
+      (let ((tessera-mu4e-headers--moving t)
+            moved)
+        (cl-labels
+            ((run-in-headers (native-function native-arguments)
+               (let ((outcome
+                      (tessera-mu4e-headers--fold-move-in-headers
+                       buffer native-function native-arguments)))
+                 (setq moved (car outcome))
+                 (cdr outcome))))
+          (tessera--navigation-call
+           buffer
+           (if (eq major-mode 'mu4e-headers-mode)
+               (lambda (&rest native-arguments)
+                 (run-in-headers function native-arguments))
+             (lambda (&rest native-arguments)
+               (let ((toggle
+                      (symbol-function
+                       'mu4e-thread-fold-toggle-goto-next))
+                     (tessera--month-navigation nil))
+                 (cl-letf
+                     (((symbol-function
+                        'mu4e-thread-fold-toggle-goto-next)
+                       (lambda (&rest toggle-arguments)
+                         (run-in-headers toggle toggle-arguments))))
+                   (apply function native-arguments)))))
+           arguments
+           (lambda (_result) moved)
+           #'tessera-mu4e-headers--position-after-move))))))
 
 (defun tessera-mu4e-headers--view-prev-or-next
     (function move backwards)
   "Call native view FUNCTION using MOVE and BACKWARDS.
 Select the other view and display the new message after MOVE returns
-a native docid.  Suppress those view side effects at a boundary
-only when the associated headers buffer has an active adapter."
-  (let ((buffer (mu4e-get-headers-buffer)))
-    (if (or (not (buffer-live-p buffer))
-            (not (buffer-local-value
-                  'tessera-mu4e-headers--active buffer)))
+a numeric target on a month-visible message.  Suppress those view
+side effects and restore headers state at a boundary only when the
+associated headers buffer has an active adapter."
+  (let ((buffer (tessera-mu4e-headers--active-buffer)))
+    (if (null buffer)
         (funcall function move backwards)
       (let ((select-function
              (symbol-function 'mu4e-select-other-view))
             (view-function
              (symbol-function 'mu4e-headers-view-message))
-            move-result
-            result)
-        (cl-letf (((symbol-function 'mu4e-select-other-view) #'ignore)
-                  ((symbol-function 'mu4e-headers-view-message)
-                   #'ignore))
-          (setq result
-                (funcall
-                 function
-                 (lambda (&rest arguments)
-                   (setq move-result (apply move arguments)))
-                 backwards)))
-        (if (not (numberp move-result))
-            result
-          (funcall select-function)
-          (funcall view-function))))))
+            (tessera--month-navigation t)
+            moved)
+        (cl-labels
+            ((run ()
+               (let (move-result result)
+                 (cl-letf (((symbol-function 'mu4e-select-other-view)
+                            #'ignore)
+                           ((symbol-function
+                             'mu4e-headers-view-message)
+                            #'ignore))
+                   (setq result
+                         (funcall
+                          function
+                          (lambda (&rest arguments)
+                            (setq move-result
+                                  (apply move arguments)))
+                          backwards)))
+                 (setq moved
+                       (and (numberp move-result)
+                            (tessera-mu4e-headers--visible-target-p
+                             buffer)))
+                 (if (not moved)
+                     result
+                   (funcall select-function)
+                   (funcall view-function)))))
+          (if tessera-mu4e-headers--moving
+              (run)
+            (let ((tessera-mu4e-headers--moving t))
+              (tessera--navigation-call
+               buffer #'run nil
+               (lambda (_result) moved)
+               #'tessera-mu4e-headers--position-after-move))))))))
 
 (defun tessera-mu4e-headers--find-if
     (function predicate &optional backward)
@@ -1540,122 +1589,104 @@ running sequential navigation, not during explicit record lookup."
   "Preserve a layout anchor across native FUNCTION with ARGUMENTS.
 Native updates replace rows and restore a column.  Follow the old
 message only while it remains selected after the native update."
-  (let* ((buffer (mu4e-get-headers-buffer))
+  (let* ((buffer (tessera-mu4e-headers--active-buffer))
          (docid
-          (when (buffer-live-p buffer)
+          (when buffer
             (with-current-buffer buffer
-              (when (and tessera-mu4e-headers--active
-                         (get-text-property
-                          (point) 'tessera-entry-point))
+              (when (get-text-property (point) 'tessera-entry-point)
                 (mu4e~headers-docid-at-point))))))
     (prog1 (apply function arguments)
       (when (and docid (buffer-live-p buffer))
         (with-current-buffer buffer
           (when (eql docid (mu4e~headers-docid-at-point))
-            (tessera-mu4e-headers--position-point)))))))
+            (tessera-mu4e-headers--position-point buffer)))))))
 
 (defun tessera-mu4e-headers--navigation (enable)
   "Install navigation integration when ENABLE is non-nil, or remove."
   (tessera-mu4e-thread-track enable)
+  (tessera--toggle-advices
+   enable
+   `((mu4e--view-prev-or-next
+      :around ,#'tessera-mu4e-headers--view-prev-or-next)
+     (mu4e~headers-move
+      :around ,#'tessera-mu4e-headers--move)
+     (mu4e~headers-prev-or-next-unread
+      :around ,#'tessera-mu4e-headers--move-unread)
+     (mu4e-headers-goto-message-id
+      :around ,#'tessera-mu4e-headers--goto-message-id)
+     ((mu4e-headers-prev-thread mu4e-headers-next-thread)
+      :around ,#'tessera-mu4e-headers--move-interactively)
+     ((mu4e-thread-goto-root mu4e-headers-thread-goto-root)
+      :around ,#'tessera-mu4e-headers--move-to-identity)
+     ((mu4e-thread-fold-goto-next
+       mu4e-thread-unfold-goto-next
+       mu4e-thread-fold-toggle-goto-next
+       mu4e-headers-thread-fold-toggle-goto-next)
+      :around ,#'tessera-mu4e-headers--fold-move-to-identity)
+     (mu4e-headers-find-if
+      :around ,#'tessera-mu4e-headers--find-if)
+     (mu4e~headers-update-handler
+      :around ,#'tessera-mu4e-headers--update)))
   (if enable
-      (advice-add 'mu4e--view-prev-or-next :around
-                  #'tessera-mu4e-headers--view-prev-or-next)
-    (advice-remove 'mu4e--view-prev-or-next
-                   #'tessera-mu4e-headers--view-prev-or-next))
-  (if enable
-      (advice-add 'mu4e~headers-move :around
-                  #'tessera-mu4e-headers--move)
-    (advice-remove 'mu4e~headers-move
-                   #'tessera-mu4e-headers--move))
-  (dolist (function '(mu4e~headers-prev-or-next-unread))
-    (if enable
-        (advice-add function :around
-                    #'tessera-mu4e-headers--move-unread)
-      (advice-remove function
-                     #'tessera-mu4e-headers--move-unread)))
-  (if enable
-      (advice-add 'mu4e-headers-goto-message-id :around
-                  #'tessera-mu4e-headers--goto-message-id)
-    (advice-remove 'mu4e-headers-goto-message-id
-                   #'tessera-mu4e-headers--goto-message-id))
-  (dolist (function '(mu4e-headers-prev-thread
-                      mu4e-headers-next-thread))
-    (if enable
-        (advice-add function :around
-                    #'tessera-mu4e-headers--move-interactively)
-      (advice-remove function
-                     #'tessera-mu4e-headers--move-interactively)))
-  (dolist (function '(mu4e-thread-goto-root
-                      mu4e-headers-thread-goto-root
-                      mu4e-view-headers-prev-unread
-                      mu4e-view-headers-next-unread
-                      mu4e-view-headers-prev-thread
-                      mu4e-view-headers-next-thread))
-    (if enable
-        (advice-add function :around
-                    #'tessera-mu4e-headers--move-to-identity)
-      (advice-remove function
-                     #'tessera-mu4e-headers--move-to-identity)))
-  (dolist (function '(mu4e-thread-fold-goto-next
-                      mu4e-thread-unfold-goto-next
-                      mu4e-thread-fold-toggle-goto-next
-                      mu4e-headers-thread-fold-toggle-goto-next))
-    (if enable
-        (advice-add
-         function :around
-         #'tessera-mu4e-headers--fold-move-to-identity)
-      (advice-remove
-       function #'tessera-mu4e-headers--fold-move-to-identity)))
-  (if enable
-      (progn
-        (advice-add 'mu4e-headers-find-if :around
-                    #'tessera-mu4e-headers--find-if)
-        (advice-add 'mu4e~headers-update-handler :around
-                    #'tessera-mu4e-headers--update)
-        (add-hook 'mu4e-headers-found-hook
-                  #'tessera-mu4e-headers--position-point t))
-    (advice-remove 'mu4e-headers-find-if
-                   #'tessera-mu4e-headers--find-if)
-    (advice-remove 'mu4e~headers-update-handler
-                   #'tessera-mu4e-headers--update)
+      (add-hook 'mu4e-headers-found-hook
+                #'tessera-mu4e-headers--position-point t)
     (remove-hook 'mu4e-headers-found-hook
                  #'tessera-mu4e-headers--position-point)))
 
+(defun tessera-mu4e-headers--update-navigation (buffer enable)
+  "Track BUFFER's shared navigation usage according to ENABLE.
+When BUFFER and ENABLE are both nil, release all tracked users."
+  (tessera--shared-resource-update
+   'tessera-mu4e-headers--navigation-users buffer enable
+   #'tessera-mu4e-headers--navigation))
+
+(defun tessera-mu4e-headers--release-all-navigation ()
+  "Release shared navigation integration for all headers buffers."
+  (tessera-mu4e-headers--update-navigation nil nil))
+
 ;;;; Configuration changes
+
+(defun tessera-mu4e-headers--refresh-active ()
+  "Force a full redraw in the current buffer when active."
+  (when tessera-mu4e-headers--active
+    (tessera-entry-clear-current)
+    (setq tessera-mu4e-headers--appearance nil)
+    (tessera-mu4e-headers--refresh)))
 
 (defun tessera-mu4e-headers--glyphs-changed (option)
   "Refresh active mu4e views after glyph OPTION changes.
 Nil means explicitly refresh all glyphs and their hover faces."
-  (when (or (null option)
-            (memq option '(tessera-mu4e-headers-glyphs
-                           tessera-month-glyphs
-                           tessera-thread-glyphs
-                           tessera-entry-ellipsis
-                           tessera-glyph-style tessera-glyph-color)))
-    (tessera-mu4e-headers--months-changed nil)))
+  (when (tessera--glyph-option-relevant-p
+         option 'tessera-mu4e-headers-glyphs t)
+    (tessera--refresh-backend-views
+     'mu4e-headers 'mu4e-headers-mode
+     #'tessera-mu4e-headers--refresh-active
+     #'tessera-mu4e-headers--register)))
 
 (defun tessera-mu4e-headers--months-changed (option)
   "Refresh active mu4e views affected by month OPTION.
-Nil requests a full refresh, including glyphs and sorting."
+Nil requests a full refresh, including glyphs."
   (when (or (null option)
             (memq option '(tessera-month-grouping
                            tessera-mu4e-headers-month-grouping
                            tessera-mu4e-headers-month-thread-date)))
-    (when (gethash 'mu4e-headers tessera--entry-backends)
-      (tessera-mu4e-headers--register))
-    (save-selected-window
-      (tessera--map-mode-buffers
-       'mu4e-headers-mode
-       (lambda ()
-         (when tessera-mu4e-headers--active
-           (tessera-entry-clear-current)
-           (setq tessera-mu4e-headers--appearance nil)
-           (tessera-mu4e-headers--refresh)))))))
+    (tessera--refresh-backend-views
+     'mu4e-headers 'mu4e-headers-mode
+     #'tessera-mu4e-headers--refresh-active
+     (when (null option) #'tessera-mu4e-headers--register))))
 
 ;;;; Buffer lifecycle
 
-(defun tessera-mu4e-headers--restore-native-state ()
-  "Restore native state in the current mu4e headers buffer."
+(defun tessera-mu4e-headers--kill-buffer ()
+  "Release navigation resources before killing this headers buffer."
+  (when tessera-mu4e-headers--active
+    (setq tessera-mu4e-headers--active nil)
+    (tessera-mu4e-headers--update-navigation (current-buffer) nil)))
+
+(defun tessera-mu4e-headers--restore-native-state
+    (&optional teardown)
+  "Restore native state in the current mu4e headers buffer.
+Skip restoring `hl-line-mode' when TEARDOWN is non-nil."
   (tessera--header-line-disable)
   (setq tessera-mu4e-headers--active nil)
   (remove-hook 'after-change-functions
@@ -1667,14 +1698,18 @@ Nil requests a full refresh, including glyphs and sorting."
   (remove-hook 'pre-redisplay-functions
                #'tessera-mu4e-headers--refresh t)
   (remove-hook 'change-major-mode-hook
-               #'tessera-mu4e-headers--disable t)
+               #'tessera-mu4e-headers--teardown t)
+  (remove-hook 'kill-buffer-hook
+               #'tessera-mu4e-headers--kill-buffer t)
   (tessera-month-clear)
-  (let ((native-hl-line tessera-mu4e-headers--saved-hl-line)
-        error-data)
+  (let ((native-hl-line tessera-mu4e-headers--saved-hl-line))
     (unwind-protect
-        (condition-case error
-            (tessera-mu4e-headers--sync t)
-          (error (setq error-data error)))
+        (tessera-mu4e-headers--sync t)
+      (save-restriction
+        (widen)
+        (tessera-entry-clear-current)
+        (tessera-entry-clear-layout)
+        (remove-overlays nil nil 'tessera-mu4e-footer t))
       (tessera--restore-settings
        tessera-mu4e-headers--saved-settings)
       (setq tessera-mu4e-headers--saved-settings nil
@@ -1682,18 +1717,15 @@ Nil requests a full refresh, including glyphs and sorting."
             tessera-mu4e-headers--appearance nil
             tessera-mu4e-headers--dirty t
             tessera-mu4e-headers--threads nil
-            tessera-mu4e-headers--leading-width 0)
-      (unless (or tessera-mu4e-headers--bulk-deactivating
-                  (seq-some
-                   (lambda (buffer)
-                     (buffer-local-value
-                      'tessera-mu4e-headers--active buffer))
-                   (buffer-list)))
-        (tessera-mu4e-headers--navigation nil))
-      (hl-line-mode (if native-hl-line 1 -1)))
-    (when error-data
-      (ignore-errors (tessera-mu4e-headers--sync t))
-      (signal (car error-data) (cdr error-data)))))
+            tessera-mu4e-headers--leading-width 8)
+      (tessera-mu4e-headers--update-navigation (current-buffer) nil)
+      (unless teardown
+        (hl-line-mode (if native-hl-line 1 -1))))))
+
+(defun tessera-mu4e-headers--teardown ()
+  "Restore native state on a major-mode change."
+  (when tessera-mu4e-headers--active
+    (tessera-mu4e-headers--restore-native-state t)))
 
 (defun tessera-mu4e-headers--enable ()
   "Enable reversible layout synchronization in this headers buffer."
@@ -1719,7 +1751,6 @@ Nil requests a full refresh, including glyphs and sorting."
             ;; Mu4e skips folded messages itself.  Its logical line
             ;; motion must not stop at visual padding newlines.
             (setq-local line-move-ignore-invisible nil)
-            (tessera-mu4e-thread-invalidate)
             (add-hook 'after-change-functions
                       #'tessera-mu4e-headers--changed nil t)
             (add-hook 'tessera-mu4e-thread-change-hook
@@ -1729,11 +1760,15 @@ Nil requests a full refresh, including glyphs and sorting."
             (add-hook 'pre-redisplay-functions
                       #'tessera-mu4e-headers--refresh nil t)
             (add-hook 'change-major-mode-hook
-                      #'tessera-mu4e-headers--disable nil t)
-            (tessera-mu4e-headers--navigation t)
+                      #'tessera-mu4e-headers--teardown nil t)
+            (add-hook 'kill-buffer-hook
+                      #'tessera-mu4e-headers--kill-buffer nil t)
+            (tessera-mu4e-headers--update-navigation
+             (current-buffer) t)
             (tessera-mu4e-headers--refresh)
             (tessera-mu4e-headers--header-line-enable)
-            (tessera-mu4e-headers--position-point)
+            (tessera-mu4e-headers--position-point
+             (current-buffer) t)
             (setq completed t))
         (unless completed
           (condition-case nil

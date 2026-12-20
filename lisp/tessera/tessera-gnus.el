@@ -4,7 +4,7 @@
 
 ;; Author: Bingshan Chang <chang@bingshan.org>
 ;; Maintainer: Bingshan Chang <chang@bingshan.org>
-;; Keywords: convenience, news
+;; Keywords: convenience, mail, news
 
 ;; This file is not part of GNU Emacs.
 
@@ -40,6 +40,8 @@
                   "tessera-gnus-summary")
 (declare-function tessera-gnus-summary--disable
                   "tessera-gnus-summary")
+(declare-function tessera-gnus-summary--release-all-prepare
+                  "tessera-gnus-summary")
 
 (declare-function tessera-gnus-summary--track-folds
                   "tessera-gnus-summary")
@@ -66,15 +68,14 @@
 (defvar tessera-gnus--installed nil
   "Whether the global Gnus integration is fully installed.")
 
-(defun tessera-gnus--map-summary-buffers (function)
-  "Call FUNCTION in each live Gnus summary buffer."
-  (tessera--map-mode-buffers 'gnus-summary-mode function))
-
 (defun tessera-gnus--enable-summary ()
   "Enable Tessera in the current Gnus summary buffer."
   (require 'tessera-gnus-summary)
-  (tessera-gnus-summary--header-line-track t)
   (tessera-gnus-summary--register)
+  (tessera-gnus-summary--header-line-track t)
+  (tessera-gnus-summary--track-folds t)
+  (tessera-gnus-summary--navigation t)
+  (tessera-gnus-article--track-content t)
   (tessera-gnus-summary--enable))
 
 (defun tessera-gnus--glyphs-changed (option)
@@ -87,6 +88,19 @@
   (when (featurep 'tessera-gnus-summary)
     (tessera-gnus-summary--months-changed option)))
 
+(defun tessera-gnus--activate ()
+  "Install Gnus hooks and enable Tessera in live summary buffers."
+  (add-hook 'tessera--glyph-change-functions
+            #'tessera-gnus--glyphs-changed)
+  (add-hook 'tessera--month-change-functions
+            #'tessera-gnus--months-changed)
+  (add-hook 'gnus-summary-mode-hook #'tessera-gnus--enable-summary)
+  (tessera--map-mode-buffers
+   'gnus-summary-mode #'tessera-gnus--enable-summary)
+  (when (featurep 'tessera-gnus-article)
+    (tessera--map-mode-buffers
+     'gnus-article-mode #'tessera-gnus-article--updated)))
+
 (defun tessera-gnus--deactivate ()
   "Remove Gnus hooks and disable every loaded adapter."
   (remove-hook 'tessera--glyph-change-functions
@@ -95,56 +109,25 @@
                #'tessera-gnus--months-changed)
   (remove-hook 'gnus-summary-mode-hook
                #'tessera-gnus--enable-summary)
-  (unwind-protect
-      (when (featurep 'tessera-gnus-article)
-        (tessera-gnus-article--track-content nil))
-    (when (featurep 'tessera-gnus-summary)
-      (unwind-protect
-          (progn
-            (tessera-gnus-summary--header-line-track nil)
-            (tessera-gnus-summary--track-folds nil))
-        (unwind-protect
-            (tessera-gnus-summary--navigation nil)
-          (tessera-gnus--map-summary-buffers
-           #'tessera-gnus-summary--disable))))))
+  (when (featurep 'tessera-gnus-article)
+    (tessera-gnus-article--track-content nil))
+  (when (featurep 'tessera-gnus-summary)
+    (tessera-gnus-summary--header-line-track nil)
+    (tessera-gnus-summary--track-folds nil)
+    (tessera-gnus-summary--navigation nil)
+    (unwind-protect
+        (tessera--map-mode-buffers
+         'gnus-summary-mode #'tessera-gnus-summary--disable)
+      (tessera-gnus-summary--release-all-prepare))))
 
 ;;;###autoload
 (define-minor-mode tessera-gnus-mode
   "Toggle Tessera UI adapters for Gnus buffers."
   :global t
   :group 'tessera-gnus
-  (if tessera-gnus-mode
-      (unless tessera-gnus--installed
-        (let (completed)
-          (unwind-protect
-              (progn
-                (add-hook 'tessera--glyph-change-functions
-                          #'tessera-gnus--glyphs-changed)
-                (add-hook 'tessera--month-change-functions
-                          #'tessera-gnus--months-changed)
-                (require 'tessera-gnus-article)
-                (require 'tessera-gnus-summary)
-                (tessera-gnus-summary--track-folds t)
-                (tessera-gnus-summary--navigation t)
-                (tessera-gnus-article--track-content t)
-                (add-hook 'gnus-summary-mode-hook
-                          #'tessera-gnus--enable-summary)
-                (tessera-gnus--map-summary-buffers
-                 #'tessera-gnus--enable-summary)
-                (tessera--map-mode-buffers
-                 'gnus-article-mode
-                 #'tessera-gnus-article--updated)
-                (setq tessera-gnus--installed t
-                      completed t))
-            (unless completed
-              (setq tessera-gnus-mode nil
-                    tessera-gnus--installed nil)
-              (condition-case nil
-                  (tessera-gnus--deactivate)
-                ((error quit) nil))))))
-    (unwind-protect
-        (tessera-gnus--deactivate)
-      (setq tessera-gnus--installed nil))))
+  (tessera--adapter-toggle
+   'tessera-gnus-mode 'tessera-gnus--installed
+   #'tessera-gnus--activate #'tessera-gnus--deactivate))
 
 (provide 'tessera-gnus)
 ;;; tessera-gnus.el ends here

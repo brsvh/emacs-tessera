@@ -11,6 +11,7 @@
 (require 'tessera)
 (require 'elfeed)
 (require 'tessera-elfeed-search)
+(require 'gnus-sum)
 (require 'tessera-gnus-summary)
 (require 'mu4e-headers)
 (require 'mu4e-update)
@@ -49,8 +50,8 @@
    :state state
    :now (seconds-to-time 100000)))
 
-(defmacro tessera-header-tests--with-curl-queue (&rest body)
-  "Run BODY with native curl dispatch and isolated queue state."
+(defmacro tessera-header-tests--with-elfeed-tracking (&rest body)
+  "Run BODY with isolated Elfeed update tracking and queue state."
   (declare (indent 0) (debug t))
   `(let ((elfeed-db '(:version 4))
          (elfeed-db-feeds (make-hash-table :test #'equal))
@@ -62,10 +63,13 @@
          (elfeed-update-init-hook nil)
          (elfeed-update-hook nil)
          (elfeed-curl-status-code 304)
+         (tessera--header-line-buffers nil)
+         (tessera--header-line-timer nil)
          (tessera-elfeed-search--requests nil)
          (tessera-elfeed-search--last-update nil)
          (tessera-elfeed-search--update-failed nil)
          (tessera-elfeed-search--batch-depth 0)
+         (tessera-elfeed-search--batch-started nil)
          (tracked (advice-member-p
                    #'tessera-elfeed-search--observe-update
                    'elfeed--update-feed)))
@@ -104,7 +108,26 @@
                "Update: 1 minute ago"
                (tessera-header-line-update
                 context (seconds-to-time 99940)
-                (seconds-to-time 100030) nil #'ignore ""))))))
+                (seconds-to-time 100030) nil #'ignore ""))))
+    (let ((running (tessera-header-line-update
+                    context nil nil t #'ignore "" t)))
+      (should (equal running "Updating…"))
+      (should-not (memq 'error
+                        (ensure-list
+                         (get-text-property 0 'face running)))))
+    (dolist (spec `((auto nil)
+                    (auto ,(seconds-to-time 100030))
+                    (next nil)
+                    (next ,(seconds-to-time 100030))))
+      (let* ((tessera-header-line-update-time (car spec))
+             (failed (tessera-header-line-update
+                      context nil (cadr spec) nil #'ignore "" t)))
+        (should (equal failed "Update: Failed"))
+        (should (memq 'error
+                      (ensure-list
+                       (get-text-property
+                        (string-match "Failed" failed)
+                        'face failed))))))))
 
 (ert-deftest tessera-header-providers-retain-properties-and-help ()
   (let* ((context (tessera-header-tests--context))
@@ -124,7 +147,9 @@
      (tessera--header-line-region 'info "a\nb" context))))
 
 (ert-deftest tessera-header-fields-use-inert-spaces ()
-  (let ((tessera-header-tests--action
+  (let ((tessera-header-line-left-padding 0)
+        (tessera-header-line-right-padding 0)
+        (tessera-header-tests--action
          (lambda (_) (tessera-header-line-button "Update" #'ignore)))
         (tessera-header-tests--info
          (lambda (_) "Query: 100%  complete"))
@@ -182,6 +207,61 @@
                                 :inherit nil)
                 'tessera-entry-hover-face))))
 
+(ert-deftest tessera-header-glyph-merges-header-and-view-overrides ()
+  (let* ((context
+          (tessera-header-tests--context
+           '( :glyph-defaults tessera-mu4e-headers--glyph-defaults
+              :glyph-overrides tessera-mu4e-headers-glyphs)))
+         (tessera-glyph-color t)
+         (tessera-header-line-glyphs
+          '((status-unread
+             :face tessera-glyph-warning-face
+             :nerd-icons ( :function nerd-icons-octicon
+                           :name "header-icon"))))
+         calls)
+    (cl-letf (((symbol-function 'display-graphic-p)
+               (lambda (&optional _frame) t))
+              ((symbol-function 'char-displayable-p)
+               (lambda (_char) t))
+              ((symbol-function 'tessera--nerd-icons-available-p)
+               (lambda () t))
+              ((symbol-function 'nerd-icons-octicon)
+               (lambda (name)
+                 (push name calls)
+                 (if (equal name "view-icon") "V" "H"))))
+      (let ((tessera-glyph-style 'unicode)
+            (tessera-mu4e-headers-glyphs
+             '((status-unread :unicode "★"))))
+        (let ((text (tessera-header-line-glyph
+                     context 'status-unread)))
+          (should (equal text "★"))
+          (should (memq 'tessera-glyph-warning-face
+                        (ensure-list
+                         (get-text-property 0 'face text))))))
+      (let ((tessera-glyph-style 'nerd-icons)
+            (tessera-mu4e-headers-glyphs
+             '((status-unread
+                :unicode "★"
+                :nerd-icons (:name "view-icon")))))
+        (let ((text (tessera-header-line-glyph
+                     context 'status-unread)))
+          (should (equal text "V"))
+          (should (equal calls '("view-icon")))
+          (should (memq 'tessera-glyph-warning-face
+                        (ensure-list
+                         (get-text-property 0 'face text))))))
+      (setq calls nil)
+      (let ((tessera-glyph-style 'nerd-icons)
+            (tessera-mu4e-headers-glyphs
+             '((status-unread :unicode "★" :nerd-icons nil))))
+        (let ((text (tessera-header-line-glyph
+                     context 'status-unread)))
+          (should (equal text "★"))
+          (should-not calls)
+          (should (memq 'tessera-glyph-warning-face
+                        (ensure-list
+                         (get-text-property 0 'face text)))))))))
+
 ;;;; Composition and width
 
 (ert-deftest tessera-header-reuses-widths-within-one-render ()
@@ -207,7 +287,8 @@
 
 (ert-deftest tessera-header-graphical-format-preserves-percent ()
   (skip-unless (display-graphic-p))
-  (let ((tessera-header-tests--info (lambda (_) "100% complete")))
+  (let ((tessera-header-line-enabled t)
+        (tessera-header-tests--info (lambda (_) "100% complete")))
     (tessera-header-tests--with-buffer
       (tessera-header-tests--enable #'ignore)
       (should (string-match-p
@@ -300,7 +381,8 @@
 ;;;; Cached state
 
 (ert-deftest tessera-header-redisplay-reuses-statistics ()
-  (let ((calls 0))
+  (let ((tessera-header-line-enabled t)
+        (calls 0))
     (tessera-header-tests--with-buffer
       (tessera-header-tests--enable
        (lambda () (cl-incf calls) (list :shown (buffer-size))))
@@ -336,37 +418,28 @@
         (should (= (plist-get state :matched) 3))))))
 
 (ert-deftest tessera-header-elfeed-observes-background-completion ()
-  (let ((tessera-elfeed-search--requests nil)
-        (tessera-elfeed-search--last-update nil)
-        (tessera-elfeed-search--update-failed nil)
-        (native-hooks 0)
-        callbacks)
-    (let ((elfeed-fetch-functions
-           (list (lambda (_url callback)
-                   (push callback callbacks)
-                   t)))
-          (elfeed-update-hook
-           (list (lambda (_) (cl-incf native-hooks))))
-          (tracked (advice-member-p
-                    #'tessera-elfeed-search--observe-update
-                    'elfeed--update-feed)))
-      (unwind-protect
-          (progn
-            (tessera-elfeed-search--header-line-track t)
-            (elfeed--update-feed "feed-one" t)
-            (elfeed--update-feed "feed-two" t)
-            (should (= (length tessera-elfeed-search--requests) 2))
-            (funcall (pop callbacks) :error)
-            (should-not tessera-elfeed-search--last-update)
-            (funcall (pop callbacks) :success)
-            (should-not tessera-elfeed-search--requests)
-            (should tessera-elfeed-search--last-update)
-            (should tessera-elfeed-search--update-failed)
-            (should (= native-hooks 0)))
-        (tessera-elfeed-search--header-line-track tracked)))))
+  (tessera-header-tests--with-elfeed-tracking
+    (let* ((native-hooks 0)
+           callbacks
+           (elfeed-fetch-functions
+            (list (lambda (_url callback)
+                    (push callback callbacks)
+                    t)))
+           (elfeed-update-hook
+            (list (lambda (_) (cl-incf native-hooks)))))
+      (elfeed--update-feed "feed-one" t)
+      (elfeed--update-feed "feed-two" t)
+      (should (= (length tessera-elfeed-search--requests) 2))
+      (funcall (pop callbacks) :error)
+      (should-not tessera-elfeed-search--last-update)
+      (funcall (pop callbacks) :success)
+      (should-not tessera-elfeed-search--requests)
+      (should tessera-elfeed-search--last-update)
+      (should tessera-elfeed-search--update-failed)
+      (should (= native-hooks 0)))))
 
 (ert-deftest tessera-header-elfeed-tracks-native-curl-queue ()
-  (tessera-header-tests--with-curl-queue
+  (tessera-header-tests--with-elfeed-tracking
     (tessera-elfeed-search--observe-batch
      (lambda ()
        (elfeed--update-feed "https://example.invalid/one" t)
@@ -384,7 +457,7 @@
 
 (ert-deftest tessera-header-elfeed-discards-old-callbacks ()
   (dolist (reset '(unjam disable))
-    (tessera-header-tests--with-curl-queue
+    (tessera-header-tests--with-elfeed-tracking
       (elfeed--update-feed "https://example.invalid/old" t)
       (let ((callback (cadr (car elfeed-curl-queue))))
         (if (eq reset 'unjam)
@@ -411,7 +484,7 @@
           (should (eq last tessera-elfeed-search--last-update)))))))
 
 (ert-deftest tessera-header-elfeed-rejects-undispatched-requests ()
-  (tessera-header-tests--with-curl-queue
+  (tessera-header-tests--with-elfeed-tracking
     (let ((elfeed-fetch-functions nil))
       (elfeed--update-feed "https://example.invalid/unhandled" t))
     (should-not tessera-elfeed-search--requests)
@@ -451,60 +524,102 @@
       (mapc #'kill-buffer buffers))))
 
 (ert-deftest tessera-header-elfeed-sync-failure-stays-in-batch ()
-  (let ((tessera-elfeed-search--requests nil)
-        (tessera-elfeed-search--last-update nil)
-        (tessera-elfeed-search--update-failed nil)
-        (elfeed-update-hook nil)
-        (elfeed-fetch-functions
-         (list (lambda (url callback)
-                 (funcall callback (if (equal url "bad")
-                                       :error :success))
-                 t)))
-        (tracked (advice-member-p
-                  #'tessera-elfeed-search--observe-update
-                  'elfeed--update-feed)))
-    (unwind-protect
-        (progn
-          (tessera-elfeed-search--header-line-track t)
+  (tessera-header-tests--with-elfeed-tracking
+    (let ((elfeed-fetch-functions
+           (list (lambda (url callback)
+                   (funcall callback (if (equal url "bad")
+                                         :error :success))
+                   t))))
+      (tessera-elfeed-search--observe-batch
+       (lambda ()
+         (elfeed--update-feed "bad")
+         (elfeed--update-feed "good")))
+      (should-not tessera-elfeed-search--requests)
+      (should tessera-elfeed-search--last-update)
+      (should tessera-elfeed-search--update-failed))))
+
+(ert-deftest tessera-header-elfeed-batch-preserves-failure-and-nesting
+    ()
+  (tessera-header-tests--with-elfeed-tracking
+    (let ((elfeed-log-error-count 0))
+      (cl-letf (((symbol-function 'elfeed-log) #'ignore))
+        ;; Empty, errored, and skipped batches keep a prior failure.
+        (setq tessera-elfeed-search--update-failed t)
+        (let ((elfeed-search-entries nil))
+          (elfeed-search-fetch-visible))
+        (should tessera-elfeed-search--update-failed)
+        (should-not tessera-elfeed-search--last-update)
+        (should-not tessera-elfeed-search--batch-started)
+        (let ((elfeed-update-init-hook
+               (list (lambda () (error "Init failed")))))
+          (should-error (elfeed-update) :type 'error))
+        (should tessera-elfeed-search--update-failed)
+        (should-not tessera-elfeed-search--last-update)
+        (should (zerop tessera-elfeed-search--batch-depth))
+        (should-not tessera-elfeed-search--batch-started)
+        (let ((elfeed-curl-queue-active 1)
+              (elfeed-feeds '("https://example.invalid/feed")))
+          (elfeed-update-background))
+        (should tessera-elfeed-search--update-failed)
+        (should-not tessera-elfeed-search--last-update)
+        (should-not tessera-elfeed-search--requests)
+        ;; Standalone updates leave batch-started nil.
+        (elfeed--update-feed "https://example.invalid/standalone" t)
+        (should-not tessera-elfeed-search--batch-started)
+        (should-not tessera-elfeed-search--update-failed)
+        (funcall (cadr (pop elfeed-curl-queue)) t)
+        (should-not tessera-elfeed-search--batch-started)
+        (should tessera-elfeed-search--last-update)
+        ;; Nested batches share batch-started across calls.
+        (setq tessera-elfeed-search--last-update nil
+              tessera-elfeed-search--update-failed nil)
+        (let ((elfeed-fetch-functions
+               (list (lambda (url callback)
+                       (funcall callback (if (equal url "bad")
+                                             :error :success))
+                       t))))
           (tessera-elfeed-search--observe-batch
            (lambda ()
-             (elfeed--update-feed "bad")
-             (elfeed--update-feed "good")))
+             (tessera-elfeed-search--observe-batch
+              (lambda () (elfeed--update-feed "bad")))
+             (should tessera-elfeed-search--batch-started)
+             (should tessera-elfeed-search--update-failed)
+             (should-not tessera-elfeed-search--last-update)
+             (elfeed--update-feed "good")
+             (should tessera-elfeed-search--update-failed)
+             (tessera-elfeed-search--observe-batch
+              (lambda () (elfeed--update-feed "good")))))
           (should-not tessera-elfeed-search--requests)
           (should tessera-elfeed-search--last-update)
-          (should tessera-elfeed-search--update-failed))
-      (tessera-elfeed-search--header-line-track tracked))))
+          (should tessera-elfeed-search--update-failed)
+          (should (zerop tessera-elfeed-search--batch-depth))
+          (should-not tessera-elfeed-search--batch-started))))))
 
 (ert-deftest tessera-header-elfeed-records-native-parse-outcome ()
   (dolist (valid '(nil t))
-    (let* ((url "https://example.invalid/feed")
-           (feed (elfeed-feed--create :id url :url url))
-           (tessera-elfeed-search--requests nil)
-           (tessera-elfeed-search--last-update nil)
-           (tessera-elfeed-search--update-failed nil)
-           (tessera-elfeed-search--batch-depth 0)
-           (native-errors 0)
-           (elfeed-parse-error-hook
-            (list (lambda (&rest _) (cl-incf native-errors))))
-           (elfeed-fetch-functions
-            (list (lambda (_url callback)
-                    (with-temp-buffer
-                      (insert (if valid
-                                  "<rss><channel/></rss>"
-                                "This is not a feed"))
-                      (goto-char (point-min))
-                      (funcall callback :parse))
-                    t))))
-      (cl-letf (((symbol-function 'elfeed-db-get-feed)
-                 (lambda (_) feed))
-                ((symbol-function 'elfeed-db-add) #'ignore)
-                ((symbol-function 'elfeed-log) #'ignore))
-        (tessera-elfeed-search--observe-update
-         #'elfeed--update-feed url t))
-      (should (eq tessera-elfeed-search--update-failed (not valid)))
-      (should (= native-errors (if valid 0 1)))
-      (should-not tessera-elfeed-search--requests)
-      (should tessera-elfeed-search--last-update))))
+    (tessera-header-tests--with-elfeed-tracking
+      (let* ((url "https://example.invalid/feed")
+             (native-errors 0)
+             (elfeed-parse-error-hook
+              (list (lambda (&rest _) (cl-incf native-errors))))
+             (elfeed-fetch-functions
+              (list (lambda (_url callback)
+                      (with-temp-buffer
+                        (insert (if valid
+                                    "<rss><channel/></rss>"
+                                  "This is not a feed"))
+                        (goto-char (point-min))
+                        (funcall callback :parse))
+                      t))))
+        (cl-letf (((symbol-function 'elfeed-db-load)
+                   (lambda (&rest _) (ert-fail "Loaded elfeed-db")))
+                  ((symbol-function 'elfeed-db-add) #'ignore)
+                  ((symbol-function 'elfeed-log) #'ignore))
+          (elfeed--update-feed url t))
+        (should (eq tessera-elfeed-search--update-failed (not valid)))
+        (should (= native-errors (if valid 0 1)))
+        (should-not tessera-elfeed-search--requests)
+        (should tessera-elfeed-search--last-update)))))
 
 ;;;; Gnus state and update observation
 
@@ -532,7 +647,9 @@
                (get-text-property (+ index 2) 'help-echo text))))))
 
 (ert-deftest tessera-header-gnus-records-only-completed-rescans ()
-  (let ((tessera-gnus-summary--update-times
+  (let ((tessera--header-line-buffers nil)
+        (tessera--header-line-timer nil)
+        (tessera-gnus-summary--update-times
          (make-hash-table :test #'equal))
         (gnus-newsgroup-name "test.group"))
     (tessera-gnus-summary--observe-rescan #'ignore nil nil)
@@ -584,52 +701,52 @@
         (mu4e-context-changed-hook nil)
         (mu4e-message-changed-hook nil)
         (mu4e-headers-found-hook nil)
+        (tessera-header-line-enabled t)
         (tessera--header-line-buffers nil)
         (tessera--header-line-timer nil)
         (reads (make-hash-table :test #'eq))
-        first second notified)
-    (tessera-header-tests--with-buffer
-      (setq first (current-buffer))
-      (tessera-header-tests--with-buffer
-        (setq second (current-buffer))
-        (dolist (buffer (list first second))
-          (with-current-buffer buffer
-            (setq major-mode 'mu4e-headers-mode)
-            (setq-local tessera-mu4e-headers--active t)
-            (tessera--header-line-enable
-             'mu4e-headers
-             (lambda ()
-               (cl-incf (gethash (current-buffer) reads 0))
-               (tessera-mu4e-headers--header-line-state))
-             nil)))
-        (tessera-mu4e-headers--header-line-track t)
-        (cl-letf (((symbol-function 'buffer-list)
-                   (lambda (&rest _) (ert-fail "Global scan")))
-                  ((symbol-function 'force-mode-line-update)
-                   (lambda (&rest _)
-                     (cl-pushnew (current-buffer) notified))))
-          (run-hooks 'mu4e-update-pre-hook 'mu4e-index-updated-hook
-                     'mu4e-context-changed-hook)
-          (should (= (length notified) 2))
-          (dolist (buffer (list first second))
-            (with-current-buffer buffer
-              (tessera--header-line-prepare)
-              (should (= (gethash buffer reads) 1))))
-          (setq notified nil)
-          (with-current-buffer first
-            (insert (propertize
-                     (concat mu4e~headers-docid-pre "17 Message\n")
-                     'msg '(:docid 17 :flags (unread))))
-            (run-hooks 'mu4e-message-changed-hook
-                       'mu4e-headers-found-hook))
-          (should (equal notified (list first)))
-          (dolist (buffer (list first second))
-            (with-current-buffer buffer
-              (tessera--header-line-prepare)
-              (should (= (gethash buffer reads)
-                         (if (eq buffer first) 2 1)))
-              (should (= (plist-get tessera--header-line-state :shown)
-                         (if (eq buffer first) 1 0))))))))))
+        notified)
+    (tessera-tests--with-buffers
+     ((first " *Header mu4e first*")
+      (second " *Header mu4e second*"))
+     (dolist (buffer (list first second))
+       (with-current-buffer buffer
+         (setq major-mode 'mu4e-headers-mode)
+         (setq-local tessera-mu4e-headers--active t)
+         (tessera--header-line-enable
+          'mu4e-headers
+          (lambda ()
+            (cl-incf (gethash (current-buffer) reads 0))
+            (tessera-mu4e-headers--header-line-state))
+          nil)))
+     (tessera-mu4e-headers--header-line-track t)
+     (cl-letf (((symbol-function 'buffer-list)
+                (lambda (&rest _) (ert-fail "Global scan")))
+               ((symbol-function 'force-mode-line-update)
+                (lambda (&rest _)
+                  (cl-pushnew (current-buffer) notified))))
+       (run-hooks 'mu4e-update-pre-hook 'mu4e-index-updated-hook
+                  'mu4e-context-changed-hook)
+       (should (= (length notified) 2))
+       (dolist (buffer (list first second))
+         (with-current-buffer buffer
+           (tessera--header-line-prepare)
+           (should (= (gethash buffer reads) 1))))
+       (setq notified nil)
+       (with-current-buffer first
+         (insert (propertize
+                  (concat mu4e~headers-docid-pre "17 Message\n")
+                  'msg '(:docid 17 :flags (unread))))
+         (run-hooks 'mu4e-message-changed-hook
+                    'mu4e-headers-found-hook))
+       (should (equal notified (list first)))
+       (dolist (buffer (list first second))
+         (with-current-buffer buffer
+           (tessera--header-line-prepare)
+           (should (= (gethash buffer reads)
+                      (if (eq buffer first) 2 1)))
+           (should (= (plist-get tessera--header-line-state :shown)
+                      (if (eq buffer first) 1 0)))))))))
 
 (ert-deftest tessera-header-mu4e-uses-native-index-timestamp ()
   (let ((mu4e-index-update-status
@@ -679,6 +796,106 @@
       (should (eq header-line-format tessera--header-line-format)))
     (should-not tessera--header-line-buffers)
     (should-not tessera--header-line-timer)))
+
+(ert-deftest tessera-header-options-notify-active-headers ()
+  (let ((tessera--header-line-buffers nil)
+        (tessera--header-line-timer nil)
+        (tessera--glyph-change-functions nil)
+        (saved-style (default-value 'tessera-glyph-style))
+        (saved-padding
+         (default-value 'tessera-header-line-left-padding))
+        (saved-glyphs (default-value 'tessera-header-line-glyphs))
+        (reads 0)
+        notified)
+    (unwind-protect
+        (tessera-header-tests--with-buffer
+          (setq-local tessera-header-line-enabled t)
+          (tessera-header-tests--enable
+           (lambda () (cl-incf reads) '(:shown 1)))
+          (tessera--header-line-prepare)
+          (should (= reads 1))
+          (should-not tessera--header-line-dirty)
+          (cl-letf (((symbol-function 'force-mode-line-update)
+                     (lambda (&rest _)
+                       (push (current-buffer) notified))))
+            (setopt tessera-glyph-style
+                    (if (eq saved-style 'ascii) 'unicode 'ascii))
+            (should (equal notified (list (current-buffer))))
+            (setq notified nil)
+            (setopt tessera-header-line-left-padding
+                    (1+ saved-padding))
+            (should (equal notified (list (current-buffer))))
+            (setq notified nil)
+            (setopt tessera-header-line-glyphs
+                    '((total :ascii "All:")))
+            (should (equal notified (list (current-buffer))))
+            (should-not tessera--header-line-dirty)
+            (tessera--header-line-prepare)
+            (should (= reads 1))))
+      (set-default 'tessera-glyph-style saved-style)
+      (set-default 'tessera-header-line-left-padding
+                   saved-padding)
+      (set-default 'tessera-header-line-glyphs saved-glyphs))))
+
+(ert-deftest tessera-header-option-prunes-and-refreshes-on-error ()
+  (let ((tessera--header-line-buffers nil)
+        (tessera--header-line-timer nil)
+        (saved (default-value 'tessera-header-line-enabled)))
+    (unwind-protect
+        (progn
+          (let ((dead (generate-new-buffer " *Header dead*"))
+                (timer (run-with-timer 60 nil #'ignore)))
+            (kill-buffer dead)
+            (setq tessera--header-line-buffers (list dead)
+                  tessera--header-line-timer timer)
+            (tessera--set-header-line-option
+             'tessera-header-line-enabled t)
+            (should-not tessera--header-line-buffers)
+            (should-not tessera--header-line-timer)
+            (should-not (memq timer timer-list)))
+          (tessera-tests--with-buffers
+           ((first " *Header first*")
+            (second " *Header second*")
+            (third " *Header third*"))
+           (let ((dead (generate-new-buffer " *Header dead*"))
+                 (fail nil)
+                 (reads 0)
+                 refreshed)
+             (kill-buffer dead)
+             (with-current-buffer first
+               (tessera-header-tests--enable
+                (lambda () (when fail (error "First failed")))))
+             (with-current-buffer second
+               (tessera-header-tests--enable
+                (lambda () (when fail (error "Second failed")))))
+             (with-current-buffer third
+               (tessera-header-tests--enable
+                (lambda ()
+                  (cl-incf reads)
+                  (list :shown reads))))
+             (setq tessera--header-line-buffers
+                   (list dead first second third)
+                   fail t)
+             (cl-letf (((symbol-function 'force-mode-line-update)
+                        (lambda (&rest _)
+                          (push (current-buffer) refreshed))))
+               (should
+                (equal
+                 (should-error
+                  (tessera--set-header-line-option
+                   'tessera-header-line-enabled t)
+                  :type 'error)
+                 '(error "First failed"))))
+             (should (equal tessera--header-line-buffers
+                            (list first second third)))
+             (should (= reads 2))
+             (should (equal refreshed (list third)))
+             (should (equal (buffer-local-value
+                             'tessera--header-line-state third)
+                            '(:shown 2))))))
+      (when (timerp tessera--header-line-timer)
+        (cancel-timer tessera--header-line-timer))
+      (set-default 'tessera-header-line-enabled saved))))
 
 (provide 'tessera-header-line-tests)
 ;;; tessera-header-line-tests.el ends here

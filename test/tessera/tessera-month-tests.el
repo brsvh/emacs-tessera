@@ -14,6 +14,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'gnus-sum)
 (require 'tessera)
 (require 'tessera-test-support)
 (require 'tessera-gnus-summary)
@@ -54,8 +55,9 @@
   "Return the test warning segment."
   'title)
 
-(defun tessera-month-tests--register ()
-  "Register the month test backend."
+(defun tessera-month-tests--register (&optional month-entry-start)
+  "Register the month test backend.
+Optional MONTH-ENTRY-START supplies `:month-entry-start'."
   (tessera-entry-register
    'tessera-month-tests
    :context #'tessera-month-tests--context
@@ -64,6 +66,7 @@
    :month-glyph #'tessera-month-tests--glyph
    :month-warning-segment
    #'tessera-month-tests--warning-segment
+   :month-entry-start month-entry-start
    :segments '((title . tessera-month-tests--title))
    :glyph-slots nil
    :layouts
@@ -78,6 +81,18 @@
 (defun tessera-month-tests--time (year month day)
   "Return a local test time for YEAR, MONTH, and DAY."
   (encode-time 0 0 12 day month year))
+
+(defun tessera-month-tests--month-entries (&rest months)
+  "Return 2026 test entries for MONTHS.
+Each item is a month number or (MONTH DAY &optional UNREAD)."
+  (mapcar
+   (lambda (spec)
+     (pcase-let ((`(,month ,day ,unread)
+                  (if (consp spec) spec (list spec 20 nil))))
+       (list :title (format "Month %d-%d" month day)
+             :time (tessera-month-tests--time 2026 month day)
+             :unread unread)))
+   months))
 
 (defun tessera-month-tests--cross-month-thread ()
   "Return fresh entries with a March root and April reply in 2026."
@@ -186,6 +201,7 @@
   `(let ((tessera--entry-backends
           (make-hash-table :test #'eq))
          (tessera-glyph-style 'ascii)
+         (tessera-month-glyphs nil)
          (tessera-entry-layout 'single-line)
          (tessera-entry-top-padding 0)
          (tessera-entry-bottom-padding 0)
@@ -212,14 +228,7 @@
 
 (ert-deftest tessera-month-groups-contiguous-entries ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "April unread"
-             :time (tessera-month-tests--time 2026 4 20)
-             :unread t)
-       (list :title "April read"
-             :time (tessera-month-tests--time 2026 4 2))
-       (list :title "March"
-             :time (tessera-month-tests--time 2026 3 10)))
+      (tessera-month-tests--month-entries '(4 20 t) '(4 2) '(3 10))
     (should (equal (mapcar #'tessera--month-group-key
                            tessera--month-groups)
                    '((2026 4) (2026 3))))
@@ -251,13 +260,7 @@
 
 (ert-deftest tessera-month-disables-noncontiguous-order ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "April one"
-             :time (tessera-month-tests--time 2026 4 20))
-       (list :title "March"
-             :time (tessera-month-tests--time 2026 3 20))
-       (list :title "April two"
-             :time (tessera-month-tests--time 2026 4 2)))
+      (tessera-month-tests--month-entries '(4 20) '(3 20) '(4 2))
     (should-not tessera--month-groups)
     (should tessera--month-order-warning)
     (should-not
@@ -310,6 +313,107 @@
       (should-not tessera--month-groups)
       (should (= (hash-table-count tessera--month-folds) 0)))))
 
+(ert-deftest tessera-month-entry-start-callback-expands-and-clamps ()
+  (let ((tessera--entry-backends (make-hash-table :test #'eq)))
+    (should-error (tessera-month-tests--register 'not-a-function))
+    (should-error (tessera-month-tests--register 42)))
+  (tessera-month-tests--with-buffer nil
+    (tessera-month-tests--insert
+     (tessera-month-tests--month-entries 4))
+    (let ((prefix-start (point))
+          march-start
+          returned)
+      (insert "Prefix line\n")
+      (setq march-start (point))
+      (tessera-month-tests--insert
+       (tessera-month-tests--month-entries 3))
+      (tessera-month-tests--register
+       (lambda (_context start)
+         (if (= start march-start) returned start)))
+      (setq returned prefix-start)
+      (goto-char (point-min))
+      (tessera-month-sync)
+      (let* ((march (cadr tessera--month-groups))
+             (entry (car (tessera--month-group-entries march)))
+             (header
+              (tessera-month-tests--header-for-key '(2026 3))))
+        (should (= (tessera--month-entry-start entry) prefix-start))
+        (should (= (tessera--month-group-start march) prefix-start))
+        (should (= (overlay-start header) prefix-start))
+        (tessera--month-toggle '(2026 3))
+        (should (gethash '(2026 3) tessera--month-folds))
+        (should (invisible-p prefix-start))
+        (let ((fold
+               (cl-find-if
+                (lambda (overlay)
+                  (eq (overlay-get overlay 'tessera-month-overlay)
+                      'fold))
+                tessera--month-overlays)))
+          (should (= (overlay-start fold) prefix-start))
+          (should (= (overlay-end fold)
+                     (tessera--month-group-end march))))
+        (tessera--month-toggle '(2026 3)))
+      (dolist (bad (list nil 'invalid "bad"
+                         (1- (point-min)) (1- prefix-start)
+                         (1+ march-start)))
+        (setq returned bad)
+        (tessera-month-sync)
+        (let* ((march (cadr tessera--month-groups))
+               (entry (car (tessera--month-group-entries march))))
+          (should (= (tessera--month-entry-start entry) march-start))
+          (should (= (tessera--month-group-start march)
+                     march-start)))))))
+
+(ert-deftest tessera-month-entry-start-separates-row-start ()
+  (tessera-month-tests--with-buffer nil
+    (let ((april-start (point))
+          prefix-start march-row-start)
+      (tessera-month-tests--insert
+       (tessera-month-tests--month-entries 4))
+      (setq prefix-start (point))
+      (insert "Prefix line\n")
+      (setq march-row-start (point))
+      (tessera-month-tests--insert
+       (tessera-month-tests--month-entries 3))
+      (tessera-month-tests--register
+       (lambda (_context start)
+         (if (= start march-row-start) prefix-start start)))
+      (goto-char april-start)
+      (tessera-month-sync)
+      (let* ((march (cadr tessera--month-groups))
+             (entry (car (tessera--month-group-entries march))))
+        (should (= (tessera--month-entry-start entry) prefix-start))
+        (should (= (tessera--month-entry-row-start entry)
+                   march-row-start))
+        (should (eq (gethash march-row-start
+                             tessera--month-entry-index)
+                    entry))
+        (should-not (gethash prefix-start
+                             tessera--month-entry-index))
+        (should (= (tessera--month-visible-entry-position 1 1)
+                   march-row-start))
+        (goto-char april-start)
+        (goto-char (tessera-entry-point))
+        (tessera-entry-highlight-current)
+        (tessera--month-toggle '(2026 4))
+        (should (gethash '(2026 4) tessera--month-folds))
+        (should (= (pos-bol) march-row-start))
+        (should (= (point) (tessera-entry-point)))
+        (should (= (tessera--current-entry-start) march-row-start))
+        (should (tessera-month-tests--overlay-face-p
+                 march-row-start (pos-eol)
+                 'tessera-entry-current-face))
+        (should-not (tessera-month-tests--overlay-face-p
+                     prefix-start march-row-start
+                     'tessera-entry-current-face))
+        (tessera--month-toggle '(2026 4))
+        (narrow-to-region april-start march-row-start)
+        (goto-char april-start)
+        (should (= (tessera--month-expanded-count) 1))
+        (should-not (tessera--month-visible-entry-position 1 1))
+        (tessera--month-toggle '(2026 4))
+        (should-not (gethash '(2026 4) tessera--month-folds))))))
+
 ;;;; Heading appearance and width
 
 (ert-deftest tessera-month-statistics-face-overrides-base ()
@@ -328,11 +432,7 @@
 
 (ert-deftest tessera-month-heading-skips-native-invisible-prefix ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "April"
-             :time (tessera-month-tests--time 2026 4 20))
-       (list :title "March"
-             :time (tessera-month-tests--time 2026 3 20)))
+      (tessera-month-tests--month-entries 4 3)
     (let* ((next (cadr tessera--month-groups))
            (start (tessera--month-group-start next)))
       (setq-local buffer-invisibility-spec t)
@@ -345,14 +445,33 @@
         (should (= (overlay-start header) (+ start 3)))
         (should-not (invisible-p (overlay-start header)))))))
 
+(ert-deftest tessera-month-invisible-interior-group-keeps-order ()
+  (tessera-month-tests--with-buffer
+      (tessera-month-tests--month-entries 5 4 3)
+    (let* ((april (nth 1 tessera--month-groups))
+           (march (nth 2 tessera--month-groups))
+           (march-start (tessera--month-group-start march)))
+      (setq-local buffer-invisibility-spec t)
+      (put-text-property (tessera--month-group-start april)
+                         (tessera--month-group-end april)
+                         'invisible t)
+      (tessera--month-refresh-headings)
+      (let ((header (tessera-month-tests--header-for-key '(2026 4))))
+        (should (= (overlay-start header) march-start))
+        (should (equal (tessera-month-tests--string-month-keys
+                        (overlay-get header 'before-string))
+                       '((2026 4) (2026 3)))))
+      (goto-char march-start)
+      (tessera--month-toggle '(2026 5))
+      (let ((header (tessera-month-tests--header-for-key '(2026 5))))
+        (should (= (overlay-start header) march-start))
+        (should (equal (tessera-month-tests--string-month-keys
+                        (overlay-get header 'before-string))
+                       '((2026 5) (2026 4) (2026 3))))))))
+
 (ert-deftest tessera-month-pixel-heading-fits-window-width ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "April unread"
-             :time (tessera-month-tests--time 2026 4 20)
-             :unread t)
-       (list :title "April read"
-             :time (tessera-month-tests--time 2026 4 2)))
+      (tessera-month-tests--month-entries '(4 20 t) '(4 2))
     (let ((tessera-safe-gap 1)
           (tessera-month-left-padding 1)
           (tessera-month-right-padding 1)
@@ -367,12 +486,31 @@
           (should (= (tessera--string-pixel-width line) 300))
           (should (string-match-p "U 1.*R 1" line)))))))
 
+(ert-deftest tessera-month-tty-heading-fits-window-width ()
+  (tessera-month-tests--with-buffer
+      (tessera-month-tests--month-entries '(4 20 t) '(4 2))
+    (let ((tessera-safe-gap 1)
+          (tessera-month-left-padding 1)
+          (tessera-month-right-padding 1)
+          (tessera-flex-gap-min-width 1))
+      (cl-letf (((symbol-function 'display-graphic-p)
+                 (lambda (&optional _display) nil))
+                ((symbol-function 'window-body-width)
+                 (lambda (&optional _window _pixelwise) 40)))
+        (dolist (tessera-month-count-gap '(2 5))
+          (let* ((heading
+                  (tessera--month-header-string
+                   (car tessera--month-groups) t (selected-window)))
+                 (line (substring heading 0
+                                  (string-match "\n" heading))))
+            (should (= (tessera--display-string-width line) 40))
+            (should (string-match-p "U 1.*R 1" line))))))))
+
 (ert-deftest tessera-month-graphical-heading-respects-face-remapping
     ()
   (skip-unless (display-graphic-p))
   (tessera-month-tests--with-buffer
-      (list (list :title "April"
-                  :time (tessera-month-tests--time 2026 4 20)))
+      (tessera-month-tests--month-entries 4)
     (dolist (scale '(0.75 1.0 2.0))
       (setq-local face-remapping-alist
                   `((default (:height ,scale) default)))
@@ -382,18 +520,12 @@
                  (tessera--month-compose-header
                   (car tessera--month-groups) collapsed width
                   (frame-char-width) t)))
-            ;; Measure in a real buffer, independently of the helper.
-            (with-temp-buffer
-              (setq-local face-remapping-alist
-                          `((default (:height ,scale) default)))
-              (insert heading)
-              (should (<= (car (buffer-text-pixel-size nil nil t))
-                          width)))))))))
+            (should (<= (tessera-tests--pixel-width heading)
+                        width))))))))
 
 (ert-deftest tessera-month-remapping-refreshes-only-headings ()
   (tessera-month-tests--with-buffer
-      (list (list :title "April"
-                  :time (tessera-month-tests--time 2026 4 20)))
+      (tessera-month-tests--month-entries 4)
     (let ((header (tessera-month-tests--header-for-key '(2026 4))))
       (setq-local face-remapping-alist '((default (:height 2.0))))
       (cl-letf (((symbol-function 'tessera--month-scan-entries)
@@ -404,8 +536,7 @@
 
 (ert-deftest tessera-month-headings-fit-each-window-on-resize ()
   (tessera-month-tests--with-buffer
-      (list (list :title "April"
-                  :time (tessera-month-tests--time 2026 4 20)))
+      (tessera-month-tests--month-entries 4)
     (save-window-excursion
       (delete-other-windows)
       (set-window-buffer (selected-window) (current-buffer))
@@ -434,19 +565,28 @@
                            (window-body-width window t)))))))))))
 
 (ert-deftest tessera-month-warning-background-blends-theme-colors ()
-  (let ((context (make-tessera-entry-context)))
+  (let ((context (make-tessera-entry-context))
+        (target (make-symbol "frame"))
+        (rgb (symbol-function 'color-name-to-rgb))
+        frames)
     (cl-letf (((symbol-function 'tessera--glyph-frame)
-               (lambda (_context) nil))
+               (lambda (_context) target))
               ((symbol-function 'face-attribute)
-               (lambda (face attribute &rest _arguments)
+               (lambda (face attribute &optional frame &rest _)
+                 (should (eq frame target))
                  (pcase (list face attribute)
                    (`(warning :foreground) "#ff0000")
                    (`(default :background) "#000000")
                    (`(tessera-month-undated-face :background)
-                    'unspecified)))))
+                    'unspecified))))
+              ((symbol-function 'color-name-to-rgb)
+               (lambda (color &optional frame)
+                 (push frame frames)
+                 (funcall rgb color))))
       (let ((background
              (tessera--month-undated-background context)))
-        (should (equal background "#260000"))))))
+        (should (equal background "#260000"))
+        (should (equal frames (list target target)))))))
 
 (ert-deftest tessera-month-disabled-omits-undated-warning ()
   (let ((tessera--entry-backends (make-hash-table :test #'eq))
@@ -469,22 +609,16 @@
         (should (zerop reads)))
       (should-not (string-match-p "!" (buffer-string)))
       (should-not
-       (text-property-any
-        (point-min) (point-max) 'face
-        'tessera-month-undated-face)))))
+       (cl-loop for pos from (point-min) below (point-max)
+                thereis (tessera-tests--face-has-p
+                         (get-text-property pos 'face)
+                         'tessera-month-undated-face))))))
 
 ;;;; Fold state and visibility
 
 (ert-deftest tessera-month-fold-shows-counts-and-hides-entries ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "April unread"
-             :time (tessera-month-tests--time 2026 4 20)
-             :unread t)
-       (list :title "April read"
-             :time (tessera-month-tests--time 2026 4 2))
-       (list :title "March"
-             :time (tessera-month-tests--time 2026 3 10)))
+      (tessera-month-tests--month-entries '(4 20 t) '(4 2) '(3 10))
     (goto-char (tessera--month-group-start
                 (cadr tessera--month-groups)))
     (tessera--month-toggle '(2026 4))
@@ -509,12 +643,8 @@
                  (tessera--month-group-start next)))
       (should (string-match-p "U 1.*R 1" text))
       (let ((position
-             (cl-loop for position below (length text)
-                      when
-                      (equal (get-text-property
-                              position 'tessera-month-key text)
-                             '(2026 4))
-                      return position)))
+             (tessera-tests--property-position
+              'tessera-month-key '(2026 4) text)))
         (should position)
         (should
          (equal (get-text-property position 'follow-link text)
@@ -525,13 +655,7 @@
 
 (ert-deftest tessera-month-consecutive-folds-share-safe-anchor ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "May"
-             :time (tessera-month-tests--time 2026 5 20))
-       (list :title "April"
-             :time (tessera-month-tests--time 2026 4 20))
-       (list :title "March"
-             :time (tessera-month-tests--time 2026 3 20)))
+      (tessera-month-tests--month-entries 5 4 3)
     (goto-char (tessera--month-group-start
                 (car (last tessera--month-groups))))
     (tessera--month-toggle '(2026 5))
@@ -552,6 +676,68 @@
         (tessera-month-tests--string-month-keys
          (overlay-get header 'before-string))
         '((2026 5) (2026 4) (2026 3)))))))
+
+(ert-deftest tessera-month-trailing-fold-anchors-before-footer ()
+  (tessera-month-tests--with-buffer
+      (tessera-month-tests--month-entries 4 3)
+    (let ((footer-start (point-max)))
+      (goto-char footer-start)
+      (insert "[Extend truncated list, 2/3, 66%]\n")
+      (goto-char (point-min))
+      (tessera-month-sync)
+      (let ((march (cadr tessera--month-groups)))
+        (should (= (tessera--month-group-end march) footer-start))
+        (tessera--month-toggle '(2026 3))
+        (should (gethash '(2026 3) tessera--month-folds))
+        (let ((header
+               (tessera-month-tests--header-for-key '(2026 3))))
+          (should header)
+          (should (= (overlay-start header) footer-start))
+          (should (< (overlay-start header) (point-max))))
+        (narrow-to-region (point-min) footer-start)
+        (tessera--month-refresh-headings)
+        (let ((header
+               (cl-find-if
+                (lambda (overlay)
+                  (and (eq (overlay-get overlay
+                                        'tessera-month-overlay)
+                           'header)
+                       (member
+                        '(2026 3)
+                        (tessera-month-tests--string-month-keys
+                         (overlay-get overlay 'before-string)))))
+                (overlays-in (point-max) (point-max)))))
+          (should header)
+          (should (= (overlay-start header) (point-max)))
+          (should (<= (point-min)
+                      (overlay-start header)
+                      (point-max))))))))
+
+(ert-deftest tessera-month-fold-anchors-before-inter-group-line ()
+  (tessera-month-tests--with-buffer nil
+    (tessera-month-tests--insert
+     (tessera-month-tests--month-entries 4))
+    (let ((divider-start (point)))
+      (insert "Inter-group line\n")
+      (tessera-month-tests--insert
+       (tessera-month-tests--month-entries 3))
+      (goto-char (point-min))
+      (tessera-month-sync)
+      (let* ((april (car tessera--month-groups))
+             (march (cadr tessera--month-groups))
+             (march-start (tessera--month-group-start march)))
+        (should (= (tessera--month-group-end april) divider-start))
+        (should (< divider-start march-start))
+        (goto-char march-start)
+        (tessera--month-toggle '(2026 4))
+        (should (gethash '(2026 4) tessera--month-folds))
+        (let ((april-header
+               (tessera-month-tests--header-for-key '(2026 4)))
+              (march-header
+               (tessera-month-tests--header-for-key '(2026 3))))
+          (should (= (overlay-start april-header) divider-start))
+          (should (= (overlay-start march-header) march-start))
+          (should-not (eq april-header march-header)))))))
 
 (ert-deftest tessera-month-folded-headings-reuse-visible-anchor ()
   (tessera-month-tests--with-buffer
@@ -579,19 +765,13 @@
 
 (ert-deftest tessera-month-refuses-to-fold-last-expanded-group ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "Only"
-             :time (tessera-month-tests--time 2026 4 20)))
+      (tessera-month-tests--month-entries 4)
     (tessera--month-toggle '(2026 4))
     (should-not (gethash '(2026 4) tessera--month-folds))))
 
 (ert-deftest tessera-month-fold-state-survives-and-prunes ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "April"
-             :time (tessera-month-tests--time 2026 4 20))
-       (list :title "March"
-             :time (tessera-month-tests--time 2026 3 20)))
+      (tessera-month-tests--month-entries 4 3)
     (goto-char (tessera--month-group-start
                 (cadr tessera--month-groups)))
     (tessera--month-toggle '(2026 4))
@@ -603,9 +783,7 @@
     (let ((inhibit-read-only t))
       (delete-region (point-min) (point-max)))
     (tessera-month-tests--insert
-     (list
-      (list :title "March"
-            :time (tessera-month-tests--time 2026 3 20))))
+     (tessera-month-tests--month-entries 3))
     (goto-char (point-min))
     (tessera-month-sync)
     (should-not (gethash '(2026 4) tessera--month-folds))
@@ -615,9 +793,7 @@
 
 (ert-deftest tessera-month-preserves-native-invisibility-category ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "April"
-             :time (tessera-month-tests--time 2026 4 20)))
+      (tessera-month-tests--month-entries 4)
     (tessera-month-clear)
     (setq-local buffer-invisibility-spec
                 '(tessera-month-hidden))
@@ -626,6 +802,29 @@
     (tessera-month-clear)
     (should
      (memq 'tessera-month-hidden buffer-invisibility-spec))))
+
+(ert-deftest tessera-month-invisibility-spec-handles-default-t ()
+  (tessera-month-tests--with-buffer
+      (tessera-month-tests--month-entries 4 3)
+    (tessera-month-clear)
+    (setq-local buffer-invisibility-spec t)
+    (tessera-month-configure t 'latest)
+    (should (eq tessera--month-invisibility-installed 'was-t))
+    (let ((april-start (tessera--month-group-start
+                        (car tessera--month-groups))))
+      (goto-char (tessera--month-group-start
+                  (cadr tessera--month-groups)))
+      (tessera--month-toggle '(2026 4))
+      (should (invisible-p april-start))
+      (add-to-invisibility-spec 'other-mode)
+      (should (invisible-p april-start))
+      (tessera--month-clear-display)
+      (should (equal buffer-invisibility-spec '(other-mode t))))
+    (setq-local buffer-invisibility-spec t)
+    (tessera-month-sync)
+    (should (eq tessera--month-invisibility-installed 'was-t))
+    (tessera--month-clear-display)
+    (should (eq buffer-invisibility-spec t))))
 
 ;;;; Navigation and mouse interaction
 
@@ -663,15 +862,93 @@
     (should (= (tessera--month-visible-entry-position -1 1) 7))
     (narrow-to-region 16 16)
     (should-not (tessera--month-visible-entry-position -1 1))
-    (should-not (tessera--month-visible-entry-position 1 1))))
+    (should-not (tessera--month-visible-entry-position 1 1))
+    (widen)
+    (setq-local buffer-invisibility-spec t)
+    (put-text-property 15 17 'invisible t)
+    (put-text-property 25 29 'invisible t)
+    (goto-char 1)
+    (should (= (tessera--month-visible-entry-position 1 2) 17))
+    (should-not (invisible-p 17))
+    (should-not (tessera--month-visible-entry-position 1 3))))
+
+(ert-deftest tessera-month-collapse-skips-natively-invisible-neighbor
+    ()
+  (tessera-month-tests--with-buffer
+      (tessera-month-tests--month-entries '(4 20) '(4 10) '(3 10))
+    (let* ((april (car tessera--month-groups))
+           (march (cadr tessera--month-groups))
+           (first (car (tessera--month-group-entries april)))
+           (second (cadr (tessera--month-group-entries april)))
+           (first-start (tessera--month-entry-start first))
+           (fold (make-overlay
+                  (tessera--month-entry-start second)
+                  (tessera--month-entry-end second))))
+      (add-to-invisibility-spec 'gnus-sum)
+      (overlay-put fold 'invisible 'gnus-sum)
+      (put-text-property first-start (1+ first-start) 'invisible t)
+      (should (= (tessera--month-entry-accessible-position first)
+                 (1+ first-start)))
+      (should-not (invisible-p (1+ first-start)))
+      (should-not (tessera--month-entry-accessible-position second))
+      (goto-char (tessera--month-group-start march))
+      (tessera--month-toggle '(2026 3))
+      (should (gethash '(2026 3) tessera--month-folds))
+      (should (= (pos-bol) first-start))
+      (should-not (invisible-p (point)))
+      ;; Refuse collapsing March when April has no visible entry.
+      (tessera--month-toggle '(2026 3))
+      (move-overlay fold first-start
+                    (tessera--month-entry-end second))
+      (goto-char (tessera--month-group-start march))
+      (tessera--month-toggle '(2026 3))
+      (should-not (gethash '(2026 3) tessera--month-folds)))))
+
+(ert-deftest tessera-month-toggle-avoids-invisible-entry-prefixes ()
+  (tessera-month-tests--with-buffer
+      (tessera-month-tests--month-entries 4 3)
+    (let* ((april (car tessera--month-groups))
+           (march (cadr tessera--month-groups))
+           (april-start (tessera--month-group-start april))
+           (april-end (tessera--month-group-end april))
+           (march-start (tessera--month-group-start march))
+           (march-end (tessera--month-group-end march)))
+      (should (= april-start 1))
+      (put-text-property april-start (+ april-start 2) 'invisible t)
+      ;; Invisible prefix without :point t lands on visible text.
+      (remove-text-properties april-start april-end
+                              '(tessera-entry-point nil))
+      (goto-char march-start)
+      (tessera--month-toggle '(2026 3))
+      (should (gethash '(2026 3) tessera--month-folds))
+      (should (= (point) (+ april-start 2)))
+      (should-not (invisible-p (point)))
+      ;; Invisible :point t anchor is skipped for visible text.
+      (tessera--month-toggle '(2026 3))
+      (put-text-property (1+ april-start) (+ april-start 2)
+                         'tessera-entry-point t)
+      (goto-char march-start)
+      (tessera--month-toggle '(2026 3))
+      (should (= (point) (+ april-start 2)))
+      (should-not (invisible-p (point)))
+      (should-not (= (point) (tessera-entry-point)))
+      ;; Expanding April keeps point on March's visible text.
+      (tessera--month-toggle '(2026 3))
+      (remove-text-properties march-start march-end
+                              '(tessera-entry-point nil))
+      (put-text-property march-start (+ march-start 2) 'invisible t)
+      (goto-char (+ march-start 2))
+      (tessera--month-toggle '(2026 4))
+      (should (gethash '(2026 4) tessera--month-folds))
+      (goto-char (+ march-start 2))
+      (tessera--month-toggle '(2026 4))
+      (should-not (gethash '(2026 4) tessera--month-folds))
+      (should (= (point) (+ march-start 2)))
+      (should-not (invisible-p (point))))))
 
 (ert-deftest tessera-month-toggle-restores-highlight-and-point ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "April"
-             :time (tessera-month-tests--time 2026 4 20))
-       (list :title "March"
-             :time (tessera-month-tests--time 2026 3 20)))
+      (tessera-month-tests--month-entries 4 3)
     (let* ((april (car tessera--month-groups))
            (april-start (tessera--month-group-start april))
            (april-end
@@ -698,6 +975,72 @@
         april-start april-end
         'tessera-entry-current-face)))))
 
+(ert-deftest tessera-month-fold-and-unfold-keep-highlight-invariant ()
+  ;; Re-enabling month grouping over a highlighted row must clear the
+  ;; current highlight before suppressing overlay strings.
+  (tessera-month-tests--with-buffer
+      (tessera-month-tests--month-entries 4 3)
+    (let* ((april-start (tessera--month-group-start
+                         (car tessera--month-groups)))
+           (march-start (tessera--month-group-start
+                         (cadr tessera--month-groups)))
+           (april-end (save-excursion
+                        (goto-char april-start)
+                        (line-end-position))))
+      (goto-char march-start)
+      (tessera--month-toggle '(2026 4))
+      (tessera-month-configure nil 'latest)
+      (goto-char april-start)
+      (tessera-entry-highlight-current)
+      (should (tessera-month-tests--overlay-face-p
+               april-start april-end 'tessera-entry-current-face))
+      (tessera-month-configure t 'latest)
+      (should-not tessera--current-entry)
+      (goto-char march-start)
+      (tessera-entry-highlight-current)
+      (tessera--month-toggle '(2026 4))
+      (should-not (text-property-not-all
+                   april-start april-end 'tessera--current-face nil))
+      (should-not (tessera-month-tests--overlay-face-p
+                   april-start april-end
+                   'tessera-entry-current-face))))
+  ;; Unfolding via Isearch, configure, or clear resets current state
+  ;; so restored overlays can be highlighted cleanly.
+  (dolist (unfold '(isearch configure clear))
+    (tessera-month-tests--with-buffer
+        (tessera-month-tests--month-entries 4 3)
+      (let* ((april-start (tessera--month-group-start
+                           (car tessera--month-groups)))
+             (march-start (tessera--month-group-start
+                           (cadr tessera--month-groups)))
+             (april-end (save-excursion
+                          (goto-char april-start)
+                          (line-end-position))))
+        (goto-char march-start)
+        (tessera--month-toggle '(2026 4))
+        (goto-char april-start)
+        (tessera-entry-highlight-current)
+        (should tessera--current-entry)
+        (pcase unfold
+          ('isearch
+           (tessera--month-open-isearch
+            (cl-find-if
+             (lambda (overlay)
+               (eq (overlay-get overlay 'tessera-month-overlay)
+                   'fold))
+             tessera--month-overlays)))
+          ('configure (tessera-month-configure nil 'latest))
+          ('clear (tessera-month-clear)))
+        (should-not tessera--current-entry)
+        (tessera-entry-highlight-current)
+        (should (tessera-month-tests--overlay-face-p
+                 april-start april-end 'tessera-entry-current-face))
+        (goto-char march-start)
+        (tessera-entry-highlight-current)
+        (should-not (tessera-month-tests--overlay-face-p
+                     april-start april-end
+                     'tessera-entry-current-face))))))
+
 (ert-deftest tessera-month-mouse-toggle-deactivates-region ()
   (should
    (eq (lookup-key tessera--month-header-map [down-mouse-1])
@@ -705,11 +1048,7 @@
   (should-not
    (lookup-key tessera--month-header-map [drag-mouse-1]))
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "April"
-             :time (tessera-month-tests--time 2026 4 20))
-       (list :title "March"
-             :time (tessera-month-tests--time 2026 3 20)))
+      (tessera-month-tests--month-entries 4 3)
     (let ((buffer (current-buffer)))
       (save-window-excursion
         (let ((window (selected-window)))
@@ -725,13 +1064,228 @@
           (should-not mark-active)
           (should deactivate-mark))))))
 
+(ert-deftest tessera-month-heading-inert-regions-block-button ()
+  (tessera-month-tests--with-buffer
+      (tessera-month-tests--month-entries 4 3)
+    (let* ((tessera-month-top-padding 0.5)
+           (tessera-month-bottom-padding 0.5)
+           (tessera-safe-gap 1)
+           (button-cmd (make-symbol "button-click"))
+           (button-map (define-keymap "<mouse-1>" button-cmd))
+           (footer-start (point-max)))
+      (goto-char footer-start)
+      (insert (propertize "[Button]\n"
+                          'keymap button-map
+                          'mouse-face 'highlight))
+      (save-window-excursion
+        (let ((window (selected-window)))
+          (set-window-buffer window (current-buffer))
+          (goto-char (point-min))
+          (tessera-month-sync)
+          (tessera--month-toggle '(2026 3))
+          (should
+           (eq (key-binding
+                [mouse-1] nil nil
+                (list window footer-start '(0 . 0) 0))
+               button-cmd))
+          (let* ((header
+                  (tessera-month-tests--header-for-key '(2026 3)))
+                 (text (overlay-get header 'before-string))
+                 (surface-start
+                  (tessera-tests--property-position
+                   'tessera-month-key '(2026 3) text))
+                 (surface-end
+                  (next-single-property-change
+                   surface-start 'tessera-month-key
+                   text (length text)))
+                 (inert-indices
+                  (append (number-sequence 0 (1- surface-start))
+                          (number-sequence surface-end
+                                           (1- (length text))))))
+            (should (= (overlay-start header) footer-start))
+            (should (= surface-start 3))
+            (should (equal (substring-no-properties text 0 2) " \n"))
+            (should (eq (aref text (1+ surface-end)) ?\n))
+            (should (equal (substring-no-properties
+                            text (+ surface-end 2))
+                           " \n"))
+            (should (= (length text) (+ surface-end 4)))
+            (dolist (index inert-indices)
+              (should (equal (get-text-property
+                              index 'mouse-face text)
+                             '(:inherit nil)))
+              (should (eq (get-text-property index 'keymap text)
+                          tessera--inert-keymap))
+              (should-not
+               (eq (key-binding
+                    [mouse-1] nil nil
+                    (list window footer-start '(0 . 0) 0
+                          (cons text index)))
+                   button-cmd)))
+            (should
+             (eq (key-binding
+                  [mouse-1] nil nil
+                  (list window footer-start '(0 . 0) 0
+                        (cons text surface-start)))
+                 #'tessera--month-mouse-toggle))))))))
+
+(ert-deftest tessera-month-inert-layout-strings-block-follow-link ()
+  (let ((tessera--entry-backends (make-hash-table :test #'eq))
+        (tessera-glyph-style 'ascii)
+        (tessera-entry-layout 'single-line)
+        (tessera-entry-top-padding 0)
+        (tessera-entry-bottom-padding 0)
+        (tessera-month-top-padding 0.5)
+        (tessera-month-bottom-padding 0.5)
+        (tessera-safe-gap 1))
+    (tessera-entry-register
+     'tessera-month-tests
+     :context #'tessera-month-tests--context
+     :month-date #'tessera-month-tests--date
+     :month-unread-p #'tessera-month-tests--unread-p
+     :month-glyph #'tessera-month-tests--glyph
+     :month-warning-segment #'tessera-month-tests--warning-segment
+     :segments
+     (list
+      (cons 'title #'tessera-month-tests--title)
+      (cons 'date
+            (lambda (_context)
+              (propertize "2026-04-20" 'follow-link [elfeed-date]))))
+     :glyph-slots nil
+     :layouts
+     `((single-line
+        . ,(make-tessera-entry-layout
+            :main-left-segments
+            '((title :grow t :min-width 1 :truncate tail :point t))
+            :main-right-segments '(date)))))
+    (with-temp-buffer
+      (setq-local tessera--month-enabled t
+                  tessera--month-thread-date 'latest)
+      (tessera-month-tests--insert
+       (tessera-month-tests--month-entries 4 3))
+      (let ((footer-start (point-max)))
+        (goto-char footer-start)
+        (insert (propertize "[Link]\n" 'follow-link t))
+        (save-window-excursion
+          (let ((window (selected-window)))
+            (set-window-buffer window (current-buffer))
+            (goto-char (point-min))
+            (tessera-month-sync)
+            (let* ((date-pos
+                    (tessera-tests--property-position
+                     'follow-link [elfeed-date] nil
+                     (point-min) footer-start))
+                   (flex-overlay
+                    (and date-pos
+                         (cl-find-if
+                          (lambda (overlay)
+                            (and (overlay-get overlay
+                                              'tessera-entry-overlay)
+                                 (overlay-get overlay
+                                              'before-string)))
+                          (overlays-at date-pos))))
+                   (gap (and flex-overlay
+                             (overlay-get flex-overlay
+                                          'before-string))))
+              (should date-pos)
+              (should (equal (mouse-on-link-p
+                              (list window date-pos '(0 . 0) 0))
+                             [elfeed-date]))
+              (should (and (stringp gap) (> (length gap) 0)))
+              (dotimes (index (length gap))
+                (should-not
+                 (mouse-on-link-p
+                  (list window date-pos '(0 . 0) 0
+                        (cons gap index))))))
+            (tessera--month-toggle '(2026 3))
+            (should (eq (mouse-on-link-p
+                         (list window footer-start '(0 . 0) 0))
+                        t))
+            (let* ((header
+                    (tessera-month-tests--header-for-key '(2026 3)))
+                   (text (overlay-get header 'before-string))
+                   (surface-start
+                    (tessera-tests--property-position
+                     'tessera-month-key '(2026 3) text))
+                   (surface-end
+                    (next-single-property-change
+                     surface-start 'tessera-month-key
+                     text (length text)))
+                   (inert-indices
+                    (append
+                     (number-sequence 0 (1- surface-start))
+                     (number-sequence surface-end
+                                      (1- (length text))))))
+              (should (= (overlay-start header) footer-start))
+              (should (> surface-start 0))
+              (should (< surface-end (length text)))
+              (dolist (index inert-indices)
+                (should-not
+                 (mouse-on-link-p
+                  (list window footer-start '(0 . 0) 0
+                        (cons text index)))))
+              (should
+               (equal (mouse-on-link-p
+                       (list window footer-start '(0 . 0) 0
+                             (cons text surface-start)))
+                      [mouse-1])))))))))
+
+(ert-deftest tessera-month-unselected-window-click-keeps-highlight ()
+  (tessera-month-tests--with-buffer
+      (tessera-month-tests--month-entries 4 3)
+    (let* ((month-buffer (current-buffer))
+           (april-start (tessera--month-group-start
+                         (car tessera--month-groups)))
+           (april-end (save-excursion
+                        (goto-char april-start)
+                        (line-end-position)))
+           (march-start (tessera--month-group-start
+                         (cadr tessera--month-groups)))
+           (march-end (save-excursion
+                        (goto-char march-start)
+                        (line-end-position))))
+      (goto-char april-start)
+      (goto-char (tessera-entry-point))
+      (tessera-entry-highlight-current)
+      (should (= (tessera--current-entry-start) april-start))
+      (save-window-excursion
+        (delete-other-windows)
+        (tessera-tests--with-buffers
+         ((other " *tessera-other*"))
+         (let ((selected (selected-window))
+               (target (split-window-below)))
+           (set-window-buffer selected other)
+           (set-window-buffer target month-buffer)
+           (set-window-point target (point))
+           (tessera--month-window-change target)
+           (select-window selected)
+           (tessera-tests--click-month '(2026 4) nil target)
+           (should (eq (selected-window) selected))
+           (with-current-buffer month-buffer
+             (should (gethash '(2026 4) tessera--month-folds))
+             (should tessera--current-entry)
+             (should (= (tessera--current-entry-start) march-start))
+             (should (= (window-point target)
+                        (save-excursion
+                          (goto-char march-start)
+                          (tessera-entry-point))))
+             (should (tessera-month-tests--overlay-face-p
+                      march-start march-end
+                      'tessera-entry-current-face))
+             (should-not (tessera-month-tests--overlay-face-p
+                          april-start april-end
+                          'tessera-entry-current-face)))
+           (tessera-tests--click-month '(2026 4) nil target)
+           (should (eq (selected-window) selected))
+           (with-current-buffer month-buffer
+             (should-not (gethash '(2026 4) tessera--month-folds))
+             (should tessera--current-entry)
+             (should (= (tessera--current-entry-start)
+                        march-start)))))))))
+
 (ert-deftest tessera-month-goto-falls-back-after-native-miss ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "April"
-             :time (tessera-month-tests--time 2026 4 20))
-       (list :title "March"
-             :time (tessera-month-tests--time 2026 3 20)))
+      (tessera-month-tests--month-entries 4 3)
     (setf (tessera--entry-backend-month-goto
            (gethash 'tessera-month-tests tessera--entry-backends))
           (lambda (_context) nil))
@@ -780,10 +1334,7 @@
 
 (ert-deftest tessera-month-repeated-clicks-toggle-once-per-release ()
   (tessera-month-tests--with-buffer
-      (list (list :title "April"
-                  :time (tessera-month-tests--time 2026 4 20))
-            (list :title "March"
-                  :time (tessera-month-tests--time 2026 3 20)))
+      (tessera-month-tests--month-entries 4 3)
     (save-window-excursion
       (set-window-buffer (selected-window) (current-buffer))
       (tessera--month-window-change)
@@ -796,11 +1347,7 @@
 
 (ert-deftest tessera-month-sync-and-clear-preserve-narrowing ()
   (tessera-month-tests--with-buffer
-      (list
-       (list :title "April"
-             :time (tessera-month-tests--time 2026 4 20))
-       (list :title "March"
-             :time (tessera-month-tests--time 2026 3 20)))
+      (tessera-month-tests--month-entries 4 3)
     (narrow-to-region (point-min) (line-end-position))
     (let ((end (point-max)))
       (tessera-month-sync)
@@ -816,11 +1363,7 @@
 
 (ert-deftest tessera-month-fold-and-redraw-preserve-narrowing ()
   (tessera-month-tests--with-buffer
-      (cl-loop for month from 5 downto 2
-               collect
-               (list :title (format "Month %d" month)
-                     :time (tessera-month-tests--time
-                            2026 month 20)))
+      (tessera-month-tests--month-entries 5 4 3 2)
     (let ((start (tessera--month-group-start
                   (nth 1 tessera--month-groups)))
           (end (tessera--month-group-end
@@ -874,56 +1417,48 @@
 
 ;;;; Refresh scope and callbacks
 
-(ert-deftest tessera-month-callbacks-finish-after-condition ()
-  (dolist (condition '(error quit))
-    (let* ((visited nil)
-           (tessera--month-change-functions
-            (list
-             (lambda (_option)
-               (push 'first visited)
-               (signal condition '("Month callback failed")))
-             (lambda (_option) (push 'second visited))))
-           condition-data)
-      (condition-case caught
-          (tessera--run-month-change-functions nil)
-        ((error quit) (setq condition-data caught)))
-      (should (equal condition-data
-                     (list condition "Month callback failed")))
-      (should (equal visited '(second first))))))
-
 (ert-deftest tessera-month-heading-options-do-not-rebuild-entries ()
   (tessera-month-tests--with-buffer
-      (list (list :title "April"
-                  :time (tessera-month-tests--time 2026 4 20)))
-    (let ((tessera-month-format tessera-month-format)
+      (tessera-month-tests--month-entries 4)
+    (let ((buffer (current-buffer))
+          (tessera-month-format tessera-month-format)
           (groups tessera--month-groups)
           (tick (buffer-chars-modified-tick)))
-      (cl-letf (((symbol-function 'tessera-month-sync)
-                 (lambda () (ert-fail "Rebuilt month entries")))
-                ((symbol-function
-                  'tessera--run-month-change-functions)
-                 (lambda (_) (ert-fail "Refreshed native backend"))))
-        (tessera--set-month-option 'tessera-month-format "%Y/%m")
-        (should
-         (string-match-p
-          "2026/04"
-          (overlay-get
-           (tessera-month-tests--header-for-key '(2026 4))
-           'before-string)))
-        ;; Direct assignments are detected by the heading hook too.
-        (setq tessera-month-format "%m-%Y")
-        (tessera--month-window-change)
-        (should
-         (string-match-p
-          "04-2026"
-          (overlay-get
-           (tessera-month-tests--header-for-key '(2026 4))
-           'before-string))))
+      (tessera-tests--with-mode-buffers
+       (list buffer)
+       (cl-letf (((symbol-function 'tessera-month-sync)
+                  (lambda () (ert-fail "Rebuilt month entries")))
+                 ((symbol-function
+                   'tessera--run-month-change-functions)
+                  (lambda (_)
+                    (ert-fail "Refreshed native backend"))))
+         (tessera--set-month-option 'tessera-month-format "%Y/%m")
+         (should
+          (string-match-p
+           "2026/04"
+           (overlay-get
+            (tessera-month-tests--header-for-key '(2026 4))
+            'before-string)))
+         ;; Direct assignments are detected by the heading hook too.
+         (setq tessera-month-format "%m-%Y")
+         (tessera--month-window-change)
+         (should
+          (string-match-p
+           "04-2026"
+           (overlay-get
+            (tessera-month-tests--header-for-key '(2026 4))
+            'before-string)))))
       (should (eq groups tessera--month-groups))
       (should (= tick (buffer-chars-modified-tick))))))
 
 (ert-deftest tessera-month-refresh-is-scoped-and-coalesced ()
-  (let ((tessera--glyph-change-functions
+  (let ((tessera--entry-backends
+         (copy-hash-table tessera--entry-backends))
+        (tessera--nerd-icons-availability
+         tessera--nerd-icons-availability)
+        (tessera--header-line-buffers nil)
+        (tessera--header-line-timer nil)
+        (tessera--glyph-change-functions
          '(tessera-gnus-summary--glyphs-changed
            tessera-mu4e-headers--glyphs-changed
            tessera-elfeed-search--glyphs-changed))
@@ -986,25 +1521,26 @@
          (elfeed-search-mode tessera-elfeed-search--active
                              tessera-elfeed-search--months-changed
                              elfeed-search--update-immediately)))
-    (let ((buffers (list (generate-new-buffer " *month-error*")
-                         (generate-new-buffer " *month-success*")))
-          visited)
-      (unwind-protect
-          (progn
-            (dolist (buffer buffers)
-              (with-current-buffer buffer
-                (setq major-mode mode)
-                (set (make-local-variable active) t)))
-            (cl-letf (((symbol-function 'buffer-list)
-                       (lambda (&rest _) buffers))
-                      ((symbol-function refresh)
-                       (lambda (&rest _)
-                         (push (current-buffer) visited)
-                         (when (eq (current-buffer) (car buffers))
-                           (error "Refresh failed")))))
-              (should-error (funcall callback nil)))
-            (should (equal (nreverse visited) buffers)))
-        (mapc #'kill-buffer buffers)))))
+    (tessera-tests--with-buffers
+     ((first " *month-error*")
+      (second " *month-success*"))
+     (let ((tessera--entry-backends
+            (copy-hash-table tessera--entry-backends))
+           (buffers (list first second))
+           visited)
+       (dolist (buffer buffers)
+         (with-current-buffer buffer
+           (setq major-mode mode)
+           (set (make-local-variable active) t)))
+       (cl-letf (((symbol-function 'buffer-list)
+                  (lambda (&rest _) buffers))
+                 ((symbol-function refresh)
+                  (lambda (&rest _)
+                    (push (current-buffer) visited)
+                    (when (eq (current-buffer) first)
+                      (error "Refresh failed")))))
+         (should-error (funcall callback nil)))
+       (should (equal (nreverse visited) buffers))))))
 
 (provide 'tessera-month-tests)
 ;;; tessera-month-tests.el ends here

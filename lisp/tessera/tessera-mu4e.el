@@ -4,7 +4,7 @@
 
 ;; Author: Bingshan Chang <chang@bingshan.org>
 ;; Maintainer: Bingshan Chang <chang@bingshan.org>
-;; Keywords: convenience, news
+;; Keywords: convenience, mail, news
 
 ;; This file is not part of GNU Emacs.
 
@@ -38,11 +38,8 @@
 
 (declare-function tessera-mu4e-headers--register
                   "tessera-mu4e-headers")
-(declare-function tessera-mu4e-headers--navigation
+(declare-function tessera-mu4e-headers--release-all-navigation
                   "tessera-mu4e-headers")
-
-(defvar tessera-mu4e-headers--bulk-deactivating)
-
 (declare-function tessera-mu4e-headers--glyphs-changed
                   "tessera-mu4e-headers")
 (declare-function tessera-mu4e-headers--months-changed
@@ -58,16 +55,12 @@
 (defvar tessera-mu4e--installed nil
   "Whether the global mu4e integration is fully installed.")
 
-(defun tessera-mu4e--map-headers-buffers (function)
-  "Call FUNCTION in every live mu4e headers buffer."
-  (tessera--map-mode-buffers 'mu4e-headers-mode function))
-
 (defun tessera-mu4e--enable-headers ()
   "Enable Tessera in the current mu4e headers buffer."
   (require 'mu4e-headers)
   (require 'tessera-mu4e-headers)
-  (tessera-mu4e-headers--header-line-track t)
   (tessera-mu4e-headers--register)
+  (tessera-mu4e-headers--header-line-track t)
   (tessera-mu4e-headers--enable))
 
 (defun tessera-mu4e--glyphs-changed (option)
@@ -80,6 +73,17 @@
   (when (featurep 'tessera-mu4e-headers)
     (tessera-mu4e-headers--months-changed option)))
 
+(defun tessera-mu4e--activate ()
+  "Install mu4e hooks and enable existing headers buffers."
+  (add-hook 'tessera--glyph-change-functions
+            #'tessera-mu4e--glyphs-changed)
+  (add-hook 'tessera--month-change-functions
+            #'tessera-mu4e--months-changed)
+  (add-hook 'mu4e-headers-mode-hook
+            #'tessera-mu4e--enable-headers)
+  (tessera--map-mode-buffers
+   'mu4e-headers-mode #'tessera-mu4e--enable-headers))
+
 (defun tessera-mu4e--deactivate ()
   "Remove mu4e hooks and disable every active headers adapter."
   (remove-hook 'tessera--glyph-change-functions
@@ -90,11 +94,10 @@
                #'tessera-mu4e--enable-headers)
   (when (featurep 'tessera-mu4e-headers)
     (tessera-mu4e-headers--header-line-track nil)
-    (let ((tessera-mu4e-headers--bulk-deactivating t))
-      (unwind-protect
-          (tessera-mu4e--map-headers-buffers
-           #'tessera-mu4e-headers--disable)
-        (tessera-mu4e-headers--navigation nil)))))
+    (unwind-protect
+        (tessera--map-mode-buffers
+         'mu4e-headers-mode #'tessera-mu4e-headers--disable)
+      (tessera-mu4e-headers--release-all-navigation))))
 
 ;;;###autoload
 (define-minor-mode tessera-mu4e-mode
@@ -103,30 +106,9 @@ Non-thread results use `tessera-entry-layout'.  Native threading
 automatically selects the shared thread layout."
   :global t
   :group 'tessera-mu4e
-  (if tessera-mu4e-mode
-      (unless tessera-mu4e--installed
-        (let (completed)
-          (unwind-protect
-              (progn
-                (add-hook 'tessera--glyph-change-functions
-                          #'tessera-mu4e--glyphs-changed)
-                (add-hook 'tessera--month-change-functions
-                          #'tessera-mu4e--months-changed)
-                (add-hook 'mu4e-headers-mode-hook
-                          #'tessera-mu4e--enable-headers)
-                (tessera-mu4e--map-headers-buffers
-                 #'tessera-mu4e--enable-headers)
-                (setq tessera-mu4e--installed t
-                      completed t))
-            (unless completed
-              (setq tessera-mu4e-mode nil
-                    tessera-mu4e--installed nil)
-              (condition-case nil
-                  (tessera-mu4e--deactivate)
-                ((error quit) nil))))))
-    (unwind-protect
-        (tessera-mu4e--deactivate)
-      (setq tessera-mu4e--installed nil))))
+  (tessera--adapter-toggle
+   'tessera-mu4e-mode 'tessera-mu4e--installed
+   #'tessera-mu4e--activate #'tessera-mu4e--deactivate))
 
 (provide 'tessera-mu4e)
 ;;; tessera-mu4e.el ends here

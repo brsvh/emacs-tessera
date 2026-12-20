@@ -22,6 +22,9 @@
 (ert-deftest tessera-gnus-faces-use-native-rules-and-thresholds ()
   (let ((header (make-full-mail-header 1))
         (marks (string gnus-unread-mark ?\s ?\s ?\s))
+        (gnus-summary-highlight
+         (eval (car (get 'gnus-summary-highlight 'standard-value))
+               t))
         (gnus-summary-default-score 0)
         (gnus-summary-default-high-score 10)
         (gnus-summary-default-low-score -10)
@@ -37,7 +40,7 @@
     (setq gnus-newsgroup-scored '((1 . -20)))
     (should (eq (tessera-gnus-summary--native-face header marks)
                 'gnus-summary-low-unread))
-    (aset marks 0 gnus-ticked-mark)
+    (setq marks (string gnus-ticked-mark ?\s ?\s ?\s))
     (should (eq (tessera-gnus-summary--native-face header marks)
                 'gnus-summary-low-ticked))
     (let ((gnus-summary-highlight '((t . warning))))
@@ -45,7 +48,10 @@
                   'warning)))))
 
 (ert-deftest tessera-gnus-face-index-preserves-native-rules ()
-  (let ((gnus-summary-default-score 0)
+  (let ((gnus-summary-highlight
+         (eval (car (get 'gnus-summary-highlight 'standard-value))
+               t))
+        (gnus-summary-default-score 0)
         (gnus-summary-default-high-score 10)
         (gnus-summary-default-low-score -10)
         (gnus-newsgroup-scored '((1 . 20) (1 . -20) (2 . -20)
@@ -76,7 +82,7 @@
                    :thread (make-tessera-thread-context :first nil)
                    :metadata
                    (list :author "Author"
-                         :marks "    "
+                         :marks (string gnus-unread-mark ?\s ?\s ?\s)
                          :native-face 'gnus-summary-low-ticked)))
          (text (tessera-gnus-summary--author context))
          (face (get-text-property 0 'face text)))
@@ -93,22 +99,37 @@
                    :thread node
                    :metadata
                    (list :author "Author"
-                         :marks "R   "
+                         :marks (string gnus-read-mark ?\s ?\s ?\s)
                          :native-face 'gnus-summary-high-read))))
     ;; A read root can represent a thread with unread replies.
-    (should (eq (get-text-property
-                 0 'face (tessera-gnus-summary--subject context))
-                'tessera-gnus-summary-thread-unread-subject-face))
+    (let ((unread-subject (tessera-gnus-summary--subject context)))
+      (should (eq (get-text-property 0 'face unread-subject)
+                  'tessera-gnus-summary-thread-unread-subject-face))
+      (should-not (get-text-property 0 'mouse-face unread-subject)))
     (should (memq 'gnus-summary-high-read
                   (get-text-property
                    0 'face (tessera-gnus-summary--author context))))
     (setf (tessera-thread-context-unread node) 0)
-    (should (eq (get-text-property
-                 0 'face (tessera-gnus-summary--subject context))
-                'tessera-gnus-summary-thread-subject-face))
+    (let ((read-subject (tessera-gnus-summary--subject context)))
+      (should (eq (get-text-property 0 'face read-subject)
+                  'tessera-gnus-summary-thread-subject-face))
+      (should-not (get-text-property 0 'mouse-face read-subject)))
     (dolist (face '(tessera-gnus-summary-thread-subject-face
                     tessera-gnus-summary-thread-unread-subject-face))
       (should (eq (face-attribute face :weight nil t) 'bold)))))
+
+(ert-deftest tessera-gnus-faces-thread-unread-count-keeps-bold ()
+  (let ((face 'tessera-gnus-summary-thread-unread-count-face)
+        (frame (selected-frame)))
+    (should (equal (face-attribute face :inherit frame)
+                   '(bold gnus-summary-normal-unread)))
+    (tessera-tests--with-face-attributes
+     '((bold :foreground unspecified :weight bold)
+       (gnus-summary-normal-unread :weight normal
+                                   :foreground "green"))
+     (should (eq (face-attribute face :weight frame t) 'bold))
+     (should (equal (face-attribute face :foreground frame t)
+                    "green")))))
 
 (ert-deftest tessera-gnus-faces-special-states-and-unread-authors ()
   (dolist (spec '((status-spam . tessera-glyph-negative-face)
@@ -119,16 +140,15 @@
            (car spec) tessera-gnus-summary--glyph-defaults nil "?"))
          (cdr spec))))
   (let* ((header (make-full-mail-header 1 "Subject" "Author"))
-         (marks (string gnus-read-mark ?\s ?\s ?\s))
-         (context (make-tessera-entry-context
-                   :object header
-                   :metadata
-                   (list :author "Author"
-                         :marks marks
-                         :native-face 'gnus-summary-normal-read))))
+         (context (make-tessera-entry-context :object header))
+         marks)
     ;; Check every status using the same unread rule as thread counts.
     (dolist (spec (cddr (assq 'status tessera-gnus-summary--states)))
-      (aset marks 0 (symbol-value (cadr spec)))
+      (setq marks (string (symbol-value (cadr spec)) ?\s ?\s ?\s))
+      (setf (tessera-entry-context-metadata context)
+            (list :author "Author"
+                  :marks marks
+                  :native-face 'gnus-summary-normal-read))
       (dolist (node (list nil
                           (make-tessera-thread-context :first t)
                           (make-tessera-thread-context :first nil)))
@@ -144,9 +164,11 @@
                         (if (gnus-read-mark-p (aref marks 0))
                             'italic 'bold-italic))))
           (unless node
-            (let ((subject (get-text-property
-                            0 'face
-                            (tessera-gnus-summary--subject context))))
+            (let* ((subject-text
+                    (tessera-gnus-summary--subject context))
+                   (subject (get-text-property 0 'face subject-text)))
+              (should-not (get-text-property
+                           0 'mouse-face subject-text))
               (should (eq (eq (car subject) 'bold)
                           (not (gnus-read-mark-p (aref marks 0)))))
               (let* ((read (gnus-read-mark-p (aref marks 0)))
@@ -177,12 +199,12 @@
                   (if read 'normal 'bold)))))
   (let* ((header (make-full-mail-header
                   1 "Subject" "Author" "17 Feb 2025 00:00:00 +0000"))
-         (marks (string gnus-read-mark ?\s ?\s ?\s))
-         (context (make-tessera-entry-context
-                   :object header
-                   :metadata (list :marks marks))))
+         (context (make-tessera-entry-context :object header))
+         marks)
     (dolist (spec (cddr (assq 'status tessera-gnus-summary--states)))
-      (aset marks 0 (symbol-value (cadr spec)))
+      (setq marks (string (symbol-value (cadr spec)) ?\s ?\s ?\s))
+      (setf (tessera-entry-context-metadata context)
+            (list :marks marks))
       (dolist (node (list nil
                           (make-tessera-thread-context
                            :first t
@@ -201,8 +223,14 @@
 ;;;; Face synchronization
 
 (ert-deftest tessera-gnus-batch-faces-follow-native-list-changes ()
-  (tessera-gnus-summary--register)
-  (let ((gnus-show-threads nil)
+  (let ((tessera--entry-backends
+         (copy-hash-table tessera--entry-backends))
+        (gnus-show-threads t)
+        (tessera-entry-layout 'two-line)
+        (tessera-glyph-style 'ascii)
+        (gnus-summary-highlight
+         (eval (car (get 'gnus-summary-highlight 'standard-value))
+               t))
         (gnus-summary-default-score 0)
         (gnus-summary-default-high-score 10)
         (gnus-summary-default-low-score -10)
@@ -210,8 +238,9 @@
         (gnus-newsgroup-scored (list (cons 1 20)))
         (gnus-newsgroup-undownloaded '(1))
         (gnus-newsgroup-cached nil))
+    (tessera-gnus-summary--register)
     (with-temp-buffer
-      (tessera-tests--gnus-rows '(0 0))
+      (tessera-tests--gnus-rows)
       (tessera-gnus-summary--sync-buffer t)
       (should (eq (plist-get
                    (cdr (get-text-property
@@ -220,25 +249,6 @@
                   'gnus-summary-high-undownloaded))
       (setcdr (car gnus-newsgroup-scored) -20)
       (setq gnus-newsgroup-cached '(1))
-      (tessera-gnus-summary--sync-buffer)
-      (should (eq (plist-get
-                   (cdr (get-text-property
-                         (point-min) 'tessera-gnus-summary-entry))
-                   :native-face)
-                  'gnus-summary-low-unread)))))
-
-(ert-deftest tessera-gnus-faces-score-changes-refresh-without-marks ()
-  (with-temp-buffer
-    (let ((gnus-show-threads t)
-          (tessera-entry-layout 'two-line)
-          (tessera-glyph-style 'ascii)
-          (gnus-newsgroup-scored nil)
-          (gnus-summary-default-score 0)
-          (gnus-summary-default-high-score 10))
-      (tessera-gnus-summary--register)
-      (tessera-tests--gnus-rows)
-      (tessera-gnus-summary--sync-buffer)
-      (setq gnus-newsgroup-scored '((1 . 20)))
       (let ((native-face
              (symbol-function 'tessera-gnus-summary--native-face))
             (calls (make-hash-table))
@@ -257,11 +267,18 @@
         ;; User highlight rules run once even when a row is redrawn.
         (dotimes (index 5)
           (should (= (gethash (1+ index) calls) 1))))
-      (should
-       (eq (plist-get (cdr (get-text-property
-                            (point) 'tessera-gnus-summary-entry))
-                      :native-face)
-           'gnus-summary-high-unread)))))
+      (should (eq (plist-get
+                   (cdr (get-text-property
+                         (point-min) 'tessera-gnus-summary-entry))
+                   :native-face)
+                  'gnus-summary-low-unread))
+      (setcdr (car gnus-newsgroup-scored) 20)
+      (tessera-gnus-summary--sync-buffer)
+      (should (eq (plist-get
+                   (cdr (get-text-property
+                         (point-min) 'tessera-gnus-summary-entry))
+                   :native-face)
+                  'gnus-summary-high-unread)))))
 
 (provide 'tessera-gnus-face-tests)
 ;;; tessera-gnus-face-tests.el ends here

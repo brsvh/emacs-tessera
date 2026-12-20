@@ -7,11 +7,13 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'gnus-sum)
 (require 'tessera-gnus-summary)
 
 (defun tessera-tests--gnus-rows (&optional levels)
   "Insert native article rows with optional LEVELS and mixed marks."
-  (setq-local gnus-newsgroup-data nil)
+  (setq-local gnus-newsgroup-data nil
+              gnus-newsgroup-data-reverse nil)
   (cl-loop
    for id from 1
    for level in (or levels '(0 1 2 1 0))
@@ -35,6 +37,43 @@
            gnus-newsgroup-data)))
   (setq gnus-newsgroup-data (nreverse gnus-newsgroup-data))
   (goto-char (point-min)))
+
+(defun tessera-gnus-tests--replace-mark (character)
+  "Replace the mark character at point with CHARACTER.
+Preserve existing text properties and support multibyte marks."
+  (save-excursion
+    (let ((properties (text-properties-at (point))))
+      (delete-char 1)
+      (insert (apply #'propertize (char-to-string character)
+                     properties)))))
+
+(defmacro tessera-gnus-tests--with-fold-tracking (&rest body)
+  "Run BODY with Gnus fold advice enabled, restoring prior state."
+  (declare (indent 0) (debug t))
+  (let ((tracked (make-symbol "tracked")))
+    `(let ((,tracked
+            (advice-member-p
+             #'tessera-gnus-summary--fold-changed
+             'gnus-summary-hide-thread)))
+       (unwind-protect
+           (progn
+             (tessera-gnus-summary--track-folds t)
+             ,@body)
+         (tessera-gnus-summary--track-folds ,tracked)))))
+
+(defmacro tessera-gnus-tests--with-navigation (&rest body)
+  "Run BODY with Gnus navigation advice enabled, restoring state."
+  (declare (indent 0) (debug t))
+  (let ((tracked (make-symbol "tracked")))
+    `(let ((,tracked
+            (advice-member-p
+             #'tessera-gnus-summary--horizontal-recenter
+             'gnus-horizontal-recenter)))
+       (unwind-protect
+           (progn
+             (tessera-gnus-summary--navigation t)
+             ,@body)
+         (tessera-gnus-summary--navigation ,tracked)))))
 
 (provide 'tessera-gnus-test-support)
 ;;; tessera-gnus-test-support.el ends here

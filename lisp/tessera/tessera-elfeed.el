@@ -39,6 +39,8 @@
                   "tessera-elfeed-search")
 (declare-function tessera-elfeed-search--register
                   "tessera-elfeed-search")
+(declare-function tessera-elfeed-search--release-all-navigation
+                  "tessera-elfeed-search")
 
 (declare-function tessera-elfeed-search--glyphs-changed
                   "tessera-elfeed-search")
@@ -55,15 +57,11 @@
 (defvar tessera-elfeed--installed nil
   "Whether the global Elfeed integration is fully installed.")
 
-(defun tessera-elfeed--map-search-buffers (function)
-  "Call FUNCTION in every live Elfeed search buffer."
-  (tessera--map-mode-buffers 'elfeed-search-mode function))
-
 (defun tessera-elfeed--enable-search ()
   "Enable the Tessera adapter in the current Elfeed search buffer."
   (require 'tessera-elfeed-search)
-  (tessera-elfeed-search--header-line-track t)
   (tessera-elfeed-search--register)
+  (tessera-elfeed-search--header-line-track t)
   (tessera-elfeed-search--enable))
 
 (defun tessera-elfeed--glyphs-changed (option)
@@ -76,6 +74,17 @@
   (when (featurep 'tessera-elfeed-search)
     (tessera-elfeed-search--months-changed option)))
 
+(defun tessera-elfeed--activate ()
+  "Install Elfeed hooks and enable every live search buffer."
+  (add-hook 'tessera--glyph-change-functions
+            #'tessera-elfeed--glyphs-changed)
+  (add-hook 'tessera--month-change-functions
+            #'tessera-elfeed--months-changed)
+  (add-hook 'elfeed-search-mode-hook
+            #'tessera-elfeed--enable-search)
+  (tessera--map-mode-buffers
+   'elfeed-search-mode #'tessera-elfeed--enable-search))
+
 (defun tessera-elfeed--deactivate ()
   "Remove Elfeed hooks and disable every active search adapter."
   (remove-hook 'tessera--glyph-change-functions
@@ -86,38 +95,19 @@
                #'tessera-elfeed--enable-search)
   (when (featurep 'tessera-elfeed-search)
     (tessera-elfeed-search--header-line-track nil)
-    (tessera-elfeed--map-search-buffers
-     #'tessera-elfeed-search--disable)))
+    (unwind-protect
+        (tessera--map-mode-buffers
+         'elfeed-search-mode #'tessera-elfeed-search--disable)
+      (tessera-elfeed-search--release-all-navigation))))
 
 ;;;###autoload
 (define-minor-mode tessera-elfeed-mode
   "Toggle Tessera UI adapters for Elfeed buffers."
   :global t
   :group 'tessera-elfeed
-  (if tessera-elfeed-mode
-      (unless tessera-elfeed--installed
-        (let (completed)
-          (unwind-protect
-              (progn
-                (add-hook 'tessera--glyph-change-functions
-                          #'tessera-elfeed--glyphs-changed)
-                (add-hook 'tessera--month-change-functions
-                          #'tessera-elfeed--months-changed)
-                (add-hook 'elfeed-search-mode-hook
-                          #'tessera-elfeed--enable-search)
-                (tessera-elfeed--map-search-buffers
-                 #'tessera-elfeed--enable-search)
-                (setq tessera-elfeed--installed t
-                      completed t))
-            (unless completed
-              (setq tessera-elfeed-mode nil
-                    tessera-elfeed--installed nil)
-              (condition-case nil
-                  (tessera-elfeed--deactivate)
-                ((error quit) nil))))))
-    (unwind-protect
-        (tessera-elfeed--deactivate)
-      (setq tessera-elfeed--installed nil))))
+  (tessera--adapter-toggle
+   'tessera-elfeed-mode 'tessera-elfeed--installed
+   #'tessera-elfeed--activate #'tessera-elfeed--deactivate))
 
 (provide 'tessera-elfeed)
 ;;; tessera-elfeed.el ends here

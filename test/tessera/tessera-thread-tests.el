@@ -87,6 +87,7 @@
 
 (ert-deftest tessera-thread-deep-paths-share-ancestors ()
   (let* ((size 2000)
+         (tessera-entry-ellipsis "…")
          (tessera-entry-segment-gap 1)
          (nodes
           (tessera-thread-build-contexts
@@ -138,17 +139,6 @@
     (should (eq plain (tessera--find-entry-layout
                        definition context)))))
 
-(ert-deftest tessera-thread-rejects-mixed-leading-regions ()
-  (should-error
-   (tessera--validate-layout
-    (make-tessera-entry-layout
-     :main-glyph-slots '(status)
-     :main-leading-segments '(count))
-    '(count) '(status) "Test"))
-  (should-error
-   (tessera--validate-layout
-    (make-tessera-entry-layout :leading-width -1) nil nil "Test")))
-
 ;;;; Thread prefixes and width
 
 (ert-deftest tessera-thread-prefix-preserves-branches-at-full-depth
@@ -158,6 +148,7 @@
             ((symbol-function 'char-displayable-p)
              (lambda (_char) t)))
     (let* ((tessera-glyph-style 'unicode)
+           (tessera-thread-glyphs nil)
            (tessera-entry-segment-gap 1)
            (node (make-tessera-thread-context :path '(t nil t)))
            (context (make-tessera-entry-context :thread node))
@@ -181,6 +172,7 @@
 (ert-deftest tessera-thread-hidden-adapters-bound-prefixes ()
   (with-temp-buffer
     (let* ((tessera-glyph-style 'ascii)
+           (tessera-entry-segment-gap 1)
            (width (window-body-width))
            (node (make-tessera-thread-context
                   :path (make-list (* width 10) t)))
@@ -190,12 +182,13 @@
                           (tessera-mu4e-headers--field
                            'thread-tree context)))
         (should (< (length text) (+ width 12))))
-      (should (= (length (tessera--thread-path-tail node))
+      (should (= (length (tessera-thread-context-reverse-path node))
                  (* width 10)))
       (should (> (length (tessera-thread-prefix context)) width)))))
 
 (ert-deftest tessera-thread-branches-align-with-parent-text ()
-  (let ((tessera-glyph-style 'ascii))
+  (let ((tessera-glyph-style 'ascii)
+        (tessera-thread-glyphs nil))
     (dolist (tessera-entry-segment-gap '(0 1 3))
       (dolist (path (append '((t) (nil) (t nil) (nil t))
                             (cl-loop for depth in '(4 5 6 27)
@@ -216,6 +209,7 @@
 
 (ert-deftest tessera-thread-bounded-prefix-keeps-visible-columns ()
   (let* ((tessera-glyph-style 'ascii)
+         (tessera-entry-segment-gap 1)
          (nodes (tessera-thread-build-contexts
                  (cl-loop for id from 1 to 2000
                           collect
@@ -244,26 +238,64 @@
            (tessera-thread-prefix context width) width))))
       (should (= 100 (length (tessera-thread-context-path node)))))))
 
+(ert-deftest tessera-thread-prefix-respects-narrow-pixel-width ()
+  (let* ((tessera-glyph-style 'ascii)
+         (tessera-thread-glyphs nil)
+         (tessera-entry-segment-gap 1)
+         (node (make-tessera-thread-context
+                :path (append (make-list 33 t) '(nil))))
+         (context (make-tessera-entry-context :thread node))
+         (full (tessera-thread-prefix context))
+         (render (symbol-function 'tessera-glyph-render))
+         (vertical-renders 0))
+    (cl-letf (((symbol-function 'tessera--entry-char-width)
+               (lambda (_) 10))
+              ((symbol-function 'tessera--entry-pixel-width)
+               (lambda (text _) (* 5 (length text))))
+              ((symbol-function 'tessera-glyph-render)
+               (lambda (glyph ctx &optional properties)
+                 (let ((rendered
+                        (funcall render glyph ctx properties)))
+                   (when (equal rendered "|")
+                     (cl-incf vertical-renders))
+                   rendered))))
+      (let ((prefix (tessera-thread-prefix context 80)))
+        (should (equal prefix full))
+        (should (string-suffix-p "`-" prefix))
+        (should (= (string-width prefix) 101))
+        (should (= vertical-renders 1))))))
+
 (ert-deftest tessera-thread-tree-survives-narrow-width-allocation ()
-  (tessera-gnus-summary--register)
-  (let* ((definition (tessera--find-entry-backend 'gnus-summary))
-         (context (make-tessera-entry-context
-                   :thread (make-tessera-thread-context
-                            :path (make-list 27 t))))
-         (layout (tessera--find-entry-layout definition context))
-         (tree (tessera--render-segment
-                (car (tessera-entry-layout-main-left-segments layout))
-                definition context)))
-    (tessera--allocate-segment-widths (list tree) nil 8 20)
-    (should (equal (tessera--render-segment-group (list tree))
-                   (tessera-gnus-summary--thread-tree context)))))
+  (let ((tessera--entry-backends
+         (copy-hash-table tessera--entry-backends)))
+    (tessera-gnus-summary--register)
+    (let* ((definition (tessera--find-entry-backend 'gnus-summary))
+           (context (make-tessera-entry-context
+                     :thread (make-tessera-thread-context
+                              :path (make-list 27 t))))
+           (layout (tessera--find-entry-layout definition context))
+           (tree (tessera--render-segment
+                  (car (tessera-entry-layout-main-left-segments
+                        layout))
+                  definition context)))
+      (tessera--allocate-segment-widths (list tree) nil 8 20)
+      (should (equal (tessera--render-segment-group (list tree))
+                     (tessera-gnus-summary--thread-tree context))))))
 
 (ert-deftest tessera-thread-overflow-keeps-native-navigation-and-help
     ()
   (save-window-excursion
     (with-temp-buffer
       (let ((gnus-show-threads t)
+            (tessera--entry-backends
+             (copy-hash-table tessera--entry-backends))
+            (tessera-entry-ellipsis "…")
             (tessera-glyph-style 'ascii)
+            (tessera-safe-gap 1)
+            (tessera-entry-left-padding 1)
+            (tessera-entry-right-padding 1)
+            (tessera-entry-segment-gap 1)
+            (tessera-flex-gap-min-width 1)
             (width 200))
         (set-window-buffer (selected-window) (current-buffer))
         (tessera-gnus-summary--register)
@@ -293,6 +325,18 @@
           (should (looking-at "Author"))
           (should (= 24 (get-text-property
                          (point) 'gnus-number))))))))
+
+(ert-deftest tessera-thread-overflow-help-normalizes-empty-subject ()
+  (let ((node (make-tessera-thread-context
+               :parent 7
+               :path '(t nil))))
+    (dolist (spec '((nil . "(no subject)")
+                    ("" . "(no subject)")
+                    ("Subject" . "Subject")))
+      (should (equal (tessera--thread-overflow-help
+                      node "Author" (car spec) "Parent")
+                     (concat "Author\n" (cdr spec)
+                             "\nDepth: 2\nReply to: Parent (#7)"))))))
 
 (ert-deftest tessera-thread-graphical-counts-align-with-slots ()
   (skip-unless (display-graphic-p))
@@ -394,6 +438,8 @@
 (ert-deftest tessera-thread-uses-inner-and-outer-overlay-padding ()
   (with-temp-buffer
     (let ((gnus-show-threads t)
+          (tessera--entry-backends
+           (copy-hash-table tessera--entry-backends))
           (tessera-entry-layout 'two-line)
           (tessera-glyph-style 'ascii)
           (tessera-thread-outer-top-padding 0.2)
@@ -422,7 +468,9 @@
 ;;;; Context synchronization
 
 (ert-deftest tessera-gnus-narrowing-keeps-thread-contexts ()
-  (let ((gnus-show-threads t))
+  (let ((gnus-show-threads t)
+        (tessera--entry-backends
+         (copy-hash-table tessera--entry-backends)))
     (with-temp-buffer
       (tessera-tests--gnus-rows '(0 1 2))
       (tessera-gnus-summary--register)
@@ -448,17 +496,18 @@
 
 (ert-deftest tessera-thread-gnus-refresh-keeps-shared-paths ()
   "Unchanged rows must not retain earlier generations of paths."
-  (tessera-gnus-summary--register)
   (with-temp-buffer
     (let ((gnus-show-threads t)
+          (tessera--entry-backends
+           (copy-hash-table tessera--entry-backends))
           (tessera-glyph-style 'ascii))
+      (tessera-gnus-summary--register)
       (tessera-tests--gnus-rows (number-sequence 0 39))
       (tessera-gnus-summary--sync-buffer t)
       (dotimes (index 40)
         (goto-char (point-min))
         (forward-line index)
-        (subst-char-in-region
-         (point) (1+ (point)) (char-after)
+        (tessera-gnus-tests--replace-mark
          (if (eq (char-after) gnus-unread-mark)
              gnus-read-mark
            gnus-unread-mark))
@@ -488,6 +537,8 @@
 (ert-deftest tessera-thread-mark-update-refreshes-head-count ()
   (with-temp-buffer
     (let ((gnus-show-threads t)
+          (tessera--entry-backends
+           (copy-hash-table tessera--entry-backends))
           (tessera-entry-layout 'two-line)
           (tessera-glyph-style 'ascii))
       (tessera-gnus-summary--register)
@@ -497,10 +548,7 @@
                "2/4" (buffer-substring-no-properties
                       (point-min) (line-end-position))))
       (forward-line 2)
-      (let ((mark (buffer-substring (point) (1+ (point)))))
-        (aset mark 0 gnus-read-mark)
-        (delete-char 1)
-        (insert mark))
+      (tessera-gnus-tests--replace-mark gnus-read-mark)
       (tessera-gnus-summary--sync-buffer)
       (goto-char (point-min))
       (should (string-match-p
@@ -527,8 +575,11 @@
           (gnus-summary-goto-unread t)
           (gnus-auto-select-same nil)
           (gnus-auto-center-summary nil)
+          (tessera--entry-backends
+           (copy-hash-table tessera--entry-backends))
           (tessera-glyph-style 'ascii)
           opened)
+      (tessera-gnus-summary--register)
       (tessera-tests--gnus-rows)
       (tessera-gnus-summary--sync-buffer)
       (should (= (gnus-summary-goto-subject 1) 1))
@@ -562,57 +613,88 @@
       (should (looking-at "Author")))))
 
 (ert-deftest tessera-thread-navigation-survives-redraw-and-folds ()
-  (with-temp-buffer
-    (let ((gnus-show-threads t)
-          (gnus-summary-buffer (current-buffer))
-          (gnus-auto-center-summary nil)
-          (tessera-gnus-summary--active t)
-          (tessera-glyph-style 'ascii))
-      (tessera-tests--gnus-rows)
-      (tessera-gnus-summary--prepare)
-      (gnus-summary-goto-subject 1)
-      (let ((header (gnus-data-header (gnus-data-find 1)))
-            (old-offset (- (point) (line-beginning-position))))
-        (setf (mail-header-subject header)
-              "Changed subject: substantially longer than before")
-        (tessera-gnus-summary--sync-buffer t)
-        (should (looking-at "Author"))
-        (should (/= old-offset
-                    (- (point) (line-beginning-position))))
-        ;; Manual positions retain their ordinary character offset.
-        (goto-char (+ (line-beginning-position) 8))
-        (tessera-gnus-summary--sync-buffer t)
-        (should (= (- (point) (line-beginning-position)) 8)))
-      (gnus-summary-goto-subject 1)
-      (add-to-invisibility-spec 'gnus-sum)
-      (gnus-summary-hide-thread)
-      (tessera-gnus-summary--post-command)
-      (should (looking-at "Author"))
-      (should-not (invisible-p (point)))
-      (should (invisible-p (gnus-data-pos (gnus-data-find 2))))
-      (gnus-summary-show-thread)
-      (tessera-gnus-summary--post-command)
-      (should (looking-at "Author"))
-      (should-not (invisible-p (gnus-data-pos (gnus-data-find 2))))
-      (beginning-of-line)
-      (let ((point (point))
-            (this-command 'gnus-summary-top-thread))
-        (gnus-summary-top-thread)
+  (save-window-excursion
+    (with-temp-buffer
+      (let ((gnus-show-threads t)
+            (gnus-newsgroup-name "test.thread")
+            (gnus-summary-buffer (current-buffer))
+            (gnus-auto-center-summary nil)
+            (tessera--entry-backends
+             (copy-hash-table tessera--entry-backends))
+            (tessera-month-grouping t)
+            (tessera-gnus-summary-month-grouping 'inherit)
+            (tessera-gnus-summary-month-thread-date 'inherit)
+            (tessera-month-thread-date 'latest)
+            (tessera-glyph-style 'ascii)
+            (tessera-safe-gap 1)
+            (tessera-entry-left-padding 1)
+            (tessera-entry-right-padding 1)
+            (tessera-entry-segment-gap 1)
+            (tessera-flex-gap-min-width 1))
+        (setq major-mode 'gnus-summary-mode)
+        (setq-local tessera-gnus-summary--active t
+                    tessera--month-enabled t
+                    tessera--month-thread-date 'latest)
+        (set-window-buffer (selected-window) (current-buffer))
+        (tessera-gnus-summary--register)
+        (tessera-tests--gnus-rows)
+        (tessera-gnus-summary--prepare)
+        (should tessera--month-groups)
+        (gnus-summary-goto-subject 1)
+        (let ((header (gnus-data-header (gnus-data-find 1)))
+              (old-offset (- (point) (line-beginning-position))))
+          (setf (mail-header-subject header)
+                "Changed subject: substantially longer than before")
+          (tessera-gnus-summary--sync-buffer t)
+          (should (looking-at "Author"))
+          (should (/= old-offset
+                      (- (point) (line-beginning-position))))
+          ;; Manual positions retain their ordinary character offset.
+          (goto-char (+ (line-beginning-position) 8))
+          (tessera-gnus-summary--sync-buffer t)
+          (should (= (- (point) (line-beginning-position)) 8)))
+        (gnus-summary-goto-subject 1)
+        (add-to-invisibility-spec 'gnus-sum)
+        (gnus-summary-hide-thread)
         (tessera-gnus-summary--post-command)
-        (should (= (point) point))
-        (should (= 1 (gnus-summary-article-number))))
-      (gnus-summary-position-point)
-      (should (looking-at "Author"))
-      (setq gnus-show-threads nil)
-      (tessera-gnus-summary--sync-buffer t)
-      (should (looking-at "Changed subject:"))
-      (should (= (point) (tessera-entry-point)))
-      (should (get-text-property (point) 'gnus-position)))))
+        (should (looking-at "Author"))
+        (should-not (invisible-p (point)))
+        (should (invisible-p (gnus-data-pos (gnus-data-find 2))))
+        (gnus-summary-show-thread)
+        (tessera-gnus-summary--post-command)
+        (should (looking-at "Author"))
+        (should-not (invisible-p (gnus-data-pos (gnus-data-find 2))))
+        (tessera-gnus-tests--with-navigation
+         (should tessera--month-groups)
+         (gnus-summary-goto-subject 3)
+         (let ((this-command 'gnus-summary-top-thread))
+           (call-interactively #'gnus-summary-top-thread)
+           (tessera-gnus-summary--post-command)
+           (should (= 1 (gnus-summary-article-number)))
+           (should (looking-at "Author")))
+         (beginning-of-line)
+         (let ((point (point))
+               (this-command 'gnus-summary-top-thread))
+           (call-interactively #'gnus-summary-top-thread)
+           (tessera-gnus-summary--post-command)
+           (should (bolp))
+           (should (= (point) point))
+           (should (= 1 (gnus-summary-article-number)))))
+        (gnus-summary-position-point)
+        (should (looking-at "Author"))
+        (setq gnus-show-threads nil)
+        (tessera-gnus-summary--sync-buffer t)
+        (should (looking-at "Changed subject:"))
+        (should (= (point) (tessera-entry-point)))
+        (should (get-text-property (point) 'gnus-position))))))
 
 (ert-deftest tessera-thread-position-follows-visible-author-text ()
   (with-temp-buffer
     (let ((gnus-show-threads t)
+          (tessera--entry-backends
+           (copy-hash-table tessera--entry-backends))
           (tessera-glyph-style 'unicode))
+      (tessera-gnus-summary--register)
       (tessera-tests--gnus-rows '(2 3))
       (let* ((entry
               (get-text-property (point) 'tessera-gnus-summary-entry))

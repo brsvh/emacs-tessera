@@ -34,7 +34,6 @@
 (require 'cl-lib)
 (require 'color)
 (require 'gv)
-(require 'seq)
 (require 'subr-x)
 (require 'wid-edit)
 
@@ -48,6 +47,11 @@
 (defun tessera--nonnegative-number-p (value)
   "Return non-nil when VALUE is a nonnegative number."
   (and (numberp value) (>= value 0)))
+
+(define-widget 'tessera--line-height 'restricted-sexp
+  "A nonnegative vertical spacing in normal line heights."
+  :tag "Normal line heights"
+  :match-alternatives '(tessera--nonnegative-number-p))
 
 (defcustom tessera-entry-layout 'single-line
   "Layout used to render Tessera entries."
@@ -75,49 +79,37 @@
 
 (defcustom tessera-entry-top-padding 0.2
   "Height above entry content in normal line heights."
-  :type '(restricted-sexp
-          :tag "Normal line heights"
-          :match-alternatives (tessera--nonnegative-number-p))
+  :type 'tessera--line-height
   :safe #'tessera--nonnegative-number-p
   :group 'tessera)
 
 (defcustom tessera-entry-bottom-padding 0.2
   "Height below entry content in normal line heights."
-  :type '(restricted-sexp
-          :tag "Normal line heights"
-          :match-alternatives (tessera--nonnegative-number-p))
+  :type 'tessera--line-height
   :safe #'tessera--nonnegative-number-p
   :group 'tessera)
 
 (defcustom tessera-thread-outer-top-padding 0.2
   "Height above the first thread member in normal line heights."
-  :type '(restricted-sexp
-          :tag "Normal line heights"
-          :match-alternatives (tessera--nonnegative-number-p))
+  :type 'tessera--line-height
   :safe #'tessera--nonnegative-number-p
   :group 'tessera)
 
 (defcustom tessera-thread-outer-bottom-padding 0.2
   "Height below the last visible member in normal line heights."
-  :type '(restricted-sexp
-          :tag "Normal line heights"
-          :match-alternatives (tessera--nonnegative-number-p))
+  :type 'tessera--line-height
   :safe #'tessera--nonnegative-number-p
   :group 'tessera)
 
 (defcustom tessera-thread-inner-top-padding 0.05
   "Height above non-first thread members in normal line heights."
-  :type '(restricted-sexp
-          :tag "Normal line heights"
-          :match-alternatives (tessera--nonnegative-number-p))
+  :type 'tessera--line-height
   :safe #'tessera--nonnegative-number-p
   :group 'tessera)
 
 (defcustom tessera-thread-inner-bottom-padding 0.05
   "Height below non-last visible members in normal line heights."
-  :type '(restricted-sexp
-          :tag "Normal line heights"
-          :match-alternatives (tessera--nonnegative-number-p))
+  :type 'tessera--line-height
   :safe #'tessera--nonnegative-number-p
   :group 'tessera)
 
@@ -155,15 +147,19 @@ refresh of all month appearance settings.")
   (tessera--run-change-functions
    'tessera--month-change-functions option))
 
+(defvar tessera--month-heading-options
+  '(tessera-month-format
+    tessera-month-left-padding
+    tessera-month-right-padding
+    tessera-month-top-padding
+    tessera-month-bottom-padding
+    tessera-month-count-gap)
+  "Options affecting only month heading presentation.")
+
 (defun tessera--set-month-option (symbol value)
   "Set month option SYMBOL to VALUE and refresh active views."
   (set-default symbol value)
-  (if (memq symbol '(tessera-month-format
-                     tessera-month-left-padding
-                     tessera-month-right-padding
-                     tessera-month-top-padding
-                     tessera-month-bottom-padding
-                     tessera-month-count-gap))
+  (if (memq symbol tessera--month-heading-options)
       (tessera--map-mode-buffers
        nil #'tessera--month-window-change)
     (tessera--run-month-change-functions symbol)))
@@ -220,9 +216,7 @@ time in the current Emacs time zone."
 
 (defcustom tessera-month-top-padding 0.5
   "Height above a month heading in normal line heights."
-  :type '(restricted-sexp
-          :tag "Normal line heights"
-          :match-alternatives (tessera--nonnegative-number-p))
+  :type 'tessera--line-height
   :safe #'tessera--nonnegative-number-p
   :initialize #'custom-initialize-default
   :set #'tessera--set-month-option
@@ -230,9 +224,7 @@ time in the current Emacs time zone."
 
 (defcustom tessera-month-bottom-padding 0.5
   "Height below a month heading in normal line heights."
-  :type '(restricted-sexp
-          :tag "Normal line heights"
-          :match-alternatives (tessera--nonnegative-number-p))
+  :type 'tessera--line-height
   :safe #'tessera--nonnegative-number-p
   :initialize #'custom-initialize-default
   :set #'tessera--set-month-option
@@ -280,6 +272,25 @@ from the current `warning' foreground and `default' background."
 
 (defvar-local tessera--month-thread-date nil
   "Effective thread date policy in the current buffer.")
+
+(defun tessera--month-resolve-enabled (value)
+  "Resolve backend month-grouping option VALUE."
+  (if (eq value 'inherit) tessera-month-grouping value))
+
+(defun tessera--month-resolve-thread-date (value &optional allow-root)
+  "Resolve backend thread-date option VALUE.
+When ALLOW-ROOT is non-nil, `root' is permitted directly or inherited;
+otherwise explicit `root' signals an error and inherited `root' falls
+back to `latest'."
+  (if (eq value 'inherit)
+      (if (tessera--month-thread-date-p tessera-month-thread-date)
+          (if allow-root tessera-month-thread-date 'latest)
+        (error "Unsupported global month thread date: %S"
+               tessera-month-thread-date))
+    (if (if allow-root (tessera--month-thread-date-p value)
+          (eq value 'latest))
+        value
+      (error "Unsupported month thread date: %S" value))))
 
 ;;;; Data model
 
@@ -349,7 +360,9 @@ the preferred navigation position, found by `tessera-entry-point'.
 Glyph slot lists accept slot names and `(NAME :reserve t)'
 references.  A reserved reference occupies the selected glyph's
 display width without showing it.  `(NAME :optional t)' omits the
-slot when its selector returns nil, including its width.
+slot (including its width) when its selector returns nil or selects
+a `:hidden t' glyph, provided GLYPH-SLOTS-ALIGN is nil or the slot
+is inside an inline `(:slots ...)' group.
 GLYPH-SLOTS-ALIGN, when `left' or `right', packs visible prefix icons
 within the full area of all referenced slots.  Nil preserves each
 slot position.  Inline slot groups are unaffected.
@@ -423,22 +436,92 @@ Continue after errors or quits, then signal the first condition."
 
 (defun tessera--ensure-unique (values description)
   "Ensure VALUES contains unique symbols described by DESCRIPTION."
-  (unless (= (length values)
-             (length
-              (cl-delete-duplicates (copy-sequence values)
-                                    :test #'eq)))
-    (error "%s must not contain duplicate IDs" description)))
+  (cl-loop for (value . rest) on values
+           when (memq value rest)
+           do (error "%s must not contain duplicate IDs"
+                     description)))
 
 (defun tessera--ensure-plist-keys (plist allowed description)
   "Ensure PLIST uses ALLOWED keys for DESCRIPTION."
-  (unless (and (proper-list-p plist) (plistp plist)
-               (cl-loop for (key _)
-                        on plist
-                        by #'cddr
-                        always (memq key allowed)))
+  (unless (plistp plist)
     (error "%s contains invalid properties" description))
-  (tessera--ensure-unique
-   (cl-loop for (key _) on plist by #'cddr collect key) description))
+  (let (seen duplicate)
+    (cl-loop for (key _) on plist by #'cddr
+             do (unless (memq key allowed)
+                  (error "%s contains invalid properties"
+                         description))
+             (if (memq key seen)
+                 (setq duplicate t)
+               (push key seen)))
+    (when duplicate
+      (error "%s must not contain duplicate IDs" description))))
+
+(defun tessera--live-buffer (buffer-or-name)
+  "Return the live buffer for BUFFER-OR-NAME, or nil."
+  (when-let* ((buffer (and buffer-or-name
+                           (get-buffer buffer-or-name)))
+              ((buffer-live-p buffer)))
+    buffer))
+
+(defun tessera--help-echo-buffer (window object)
+  "Return the live buffer for a `help-echo' WINDOW and OBJECT."
+  (let ((buffer (if (bufferp object) object
+                  (and (window-live-p window)
+                       (window-buffer window)))))
+    (and (buffer-live-p buffer) buffer)))
+
+(defun tessera--toggle-advices (enable specs)
+  "Install or remove advice SPECS according to ENABLE.
+Each element of SPECS is (TARGETS HOW FUNCTION), where TARGETS is a
+function symbol or list of function symbols."
+  (pcase-dolist (`(,targets ,how ,function) specs)
+    (dolist (target (ensure-list targets))
+      (if enable
+          (advice-add target how function)
+        (advice-remove target function)))))
+
+(defun tessera--shared-resource-update
+    (users-var buffer enable toggle)
+  "Track BUFFER in USERS-VAR and call TOGGLE on empty transitions.
+Prune dead buffers before deciding whether shared integration stays
+active.  When BUFFER and ENABLE are both nil, clear every user."
+  (let* ((raw (symbol-value users-var))
+         (was-active (not (null raw)))
+         (old (cl-remove-if-not #'buffer-live-p raw))
+         (new (cond
+               (enable
+                (if (memq buffer old) old (cons buffer old)))
+               (buffer (delq buffer old))
+               (t nil))))
+    (set users-var new)
+    (cond
+     ((and (not was-active) new) (funcall toggle t))
+     ((and was-active (null new)) (funcall toggle nil)))))
+
+(defun tessera--adapter-toggle
+    (mode-var installed-var activate deactivate)
+  "Toggle global adapter MODE-VAR tracked by INSTALLED-VAR.
+Call ACTIVATE once on enable, rolling back with DEACTIVATE on error
+or quit.  Call DEACTIVATE on disable."
+  (if (default-value mode-var)
+      (unless (symbol-value installed-var)
+        (let (completed)
+          (unwind-protect
+              (progn
+                (funcall activate)
+                (set installed-var t)
+                (setq completed t))
+            (unless completed
+              (set-default mode-var nil)
+              (setq global-minor-modes
+                    (delq mode-var global-minor-modes))
+              (set installed-var nil)
+              (condition-case nil
+                  (funcall deactivate)
+                ((error quit) nil))))))
+    (unwind-protect
+        (funcall deactivate)
+      (set installed-var nil))))
 
 (defun tessera--run-change-functions (hook option)
   "Notify every callback on HOOK about OPTION.
@@ -512,9 +595,14 @@ Continue after errors or quits, then signal the first condition."
 Modes install these callbacks only while enabled.")
 
 (defun tessera--run-glyph-change-functions (option)
-  "Notify every glyph callback about OPTION."
-  (tessera--run-change-functions
-   'tessera--glyph-change-functions option))
+  "Notify every glyph callback and active header line about OPTION."
+  (unwind-protect
+      (tessera--run-change-functions
+       'tessera--glyph-change-functions option)
+    (unless (memq option '(tessera-month-glyphs
+                           tessera-thread-glyphs
+                           tessera-entry-ellipsis))
+      (tessera--header-line-notify))))
 
 (defun tessera--glyph-string-p (value)
   "Return non-nil for nonempty, single-line display text VALUE."
@@ -545,10 +633,10 @@ Modes install these callbacks only while enabled.")
                description)))
     (unless (or (null face) (facep face))
       (error "%s has an invalid :face: %S" description face))
-    (unless (memq (tessera-glyph-hidden glyph) '(nil t))
+    (unless (booleanp (tessera-glyph-hidden glyph))
       (error "%s has an invalid :hidden value" description))))
 
-(define-widget 'tessera-glyph-spec 'plist
+(define-widget 'tessera--glyph-spec 'plist
   "Overrides for the named fields of a Tessera glyph."
   :options
   '((:ascii (choice :tag "ASCII"
@@ -570,33 +658,39 @@ Modes install these callbacks only while enabled.")
   `(alist :key-type
           (choice ,@(mapcar (lambda (entry) `(const ,(car entry)))
                             defaults))
-          :value-type tessera-glyph-spec))
+          :value-type tessera--glyph-spec))
+
+(defun tessera--glyph-merge-plist (id base override)
+  "Merge glyph ID property lists BASE and OVERRIDE.
+Fields in OVERRIDE replace those in BASE, retaining explicit nil
+values.  Merge nested :nerd-icons descriptors field by field."
+  (let ((description (format "Glyph `%s'" id))
+        (keys '(:ascii :unicode :nerd-icons :face :hidden)))
+    (tessera--ensure-plist-keys base keys description)
+    (tessera--ensure-plist-keys override keys description)
+    (when-let* ((icons (plist-get base :nerd-icons)))
+      (tessera--ensure-plist-keys
+       icons '(:function :name) description))
+    (let ((merged (copy-tree base)))
+      (cl-loop for (key value) on override by #'cddr
+               do
+               (when (and (eq key :nerd-icons) value)
+                 (tessera--ensure-plist-keys
+                  value '(:function :name) description)
+                 (let ((icons (plist-get merged :nerd-icons)))
+                   (cl-loop for (field setting) on value by #'cddr
+                            do (setq icons
+                                     (plist-put icons field setting)))
+                   (setq value icons)))
+               (setq merged (plist-put merged key value)))
+      merged)))
 
 (defun tessera--glyph-definition (id defaults overrides)
   "Merge the named fields of glyph ID in DEFAULTS and OVERRIDES."
   (let ((base (assq id defaults)))
     (unless base (error "Unknown glyph: %S" id))
-    (tessera--ensure-plist-keys
-     (cdr base) '(:ascii :unicode :nerd-icons :face :hidden)
-     (format "Default glyph `%s'" id))
-    (let ((definition (copy-tree (cdr base)))
-          (override (cdr (assq id overrides))))
-      (tessera--ensure-plist-keys
-       override '(:ascii :unicode :nerd-icons :face :hidden)
-       (format "Glyph `%s'" id))
-      (cl-loop for (key value) on override by #'cddr
-               do
-               (when (and (eq key :nerd-icons) value)
-                 (tessera--ensure-plist-keys
-                  value '(:function :name) (format "Glyph `%s'" id))
-                 (let ((icons (copy-tree
-                               (plist-get definition :nerd-icons))))
-                   (cl-loop for (field setting) on value by #'cddr
-                            do (setq icons
-                                     (plist-put icons field setting)))
-                   (setq value icons)))
-               (setq definition (plist-put definition key value)))
-      definition)))
+    (tessera--glyph-merge-plist
+     id (cdr base) (cdr (assq id overrides)))))
 
 (defun tessera-glyph-resolve (id defaults overrides &optional ascii)
   "Return glyph ID from DEFAULTS merged with OVERRIDES.
@@ -623,7 +717,7 @@ Signal an error for invalid representations, faces, or properties."
 
 (defun tessera--validate-glyph-overrides (defaults value width)
   "Validate glyph overrides VALUE against DEFAULTS and WIDTH.
-WIDTH is a maximum column count or an alist of counts by glyph ID."
+WIDTH is a maximum column count, or nil to skip width checks."
   (tessera--ensure-list value "Glyph overrides")
   (dolist (entry value)
     (unless (and (consp entry) (assq (car entry) defaults))
@@ -631,18 +725,18 @@ WIDTH is a maximum column count or an alist of counts by glyph ID."
   (tessera--ensure-unique (mapcar #'car value) "Glyph overrides")
   (dolist (entry defaults)
     (let* ((id (car entry))
-           (glyph (tessera-glyph-resolve id defaults value "?"))
-           (limit (if (numberp width) width (alist-get id width))))
-      (dolist (text (list (tessera-glyph-ascii glyph)
-                          (tessera-glyph-unicode glyph)))
-        (when (and text limit (> (string-width text) limit))
-          (error "Glyph `%s' exceeds its %d-column width"
-                 id limit))))))
+           (glyph (tessera-glyph-resolve id defaults value "?")))
+      (when width
+        (dolist (text (list (tessera-glyph-ascii glyph)
+                            (tessera-glyph-unicode glyph)))
+          (when (and text (> (string-width text) width))
+            (error "Glyph `%s' exceeds its %d-column width"
+                   id width)))))))
 
-(defun tessera--set-glyphs (symbol value defaults &optional width)
-  "Set glyph option SYMBOL to VALUE using DEFAULTS and WIDTH.
+(defun tessera--set-glyphs (symbol value defaults)
+  "Set glyph option SYMBOL to VALUE validated against DEFAULTS.
 Validate before changing the option or notifying active adapters."
-  (tessera--validate-glyph-overrides defaults value (or width 2))
+  (tessera--validate-glyph-overrides defaults value 2)
   (set-default symbol value)
   (tessera--run-glyph-change-functions symbol))
 
@@ -653,7 +747,7 @@ Validate before changing the option or notifying active adapters."
         ('tessera-glyph-style
          (memq value '(ascii unicode nerd-icons)))
         ('tessera-glyph-color
-         (or (memq value '(nil t))
+         (or (booleanp value)
              (and (stringp value) (color-defined-p value))))
         ('tessera-entry-ellipsis (tessera--glyph-string-p value)))
     (error "Invalid %s value: %S" symbol value)))
@@ -698,20 +792,17 @@ to every glyph."
 (defun tessera--validate-thread-glyphs (value)
   "Validate thread connector overrides VALUE and their geometry."
   (tessera--validate-glyph-overrides
-   tessera--thread-glyph-defaults value
-   '((branch . 2) (last . 2) (vertical . 1)))
-  (dolist (id '(branch last vertical))
-    (let* ((glyph (tessera-glyph-resolve
-                   id tessera--thread-glyph-defaults value))
-           (width (if (eq id 'vertical) 1 2)))
-      (when (or (tessera-glyph-hidden glyph)
-                (tessera-glyph-nerd-icons glyph))
+   tessera--thread-glyph-defaults value nil)
+  (pcase-dolist (`(,id . ,plist) value)
+    (let ((width (if (eq id 'vertical) 1 2)))
+      (when (or (plist-get plist :hidden)
+                (plist-get plist :nerd-icons))
         (error "Thread glyph `%s' must be visible text" id))
-      (dolist (text (list (tessera-glyph-ascii glyph)
-                          (tessera-glyph-unicode glyph)))
-        (when (and text (/= (string-width text) width))
-          (error "Thread glyph `%s' must occupy %d columns"
-                 id width))))))
+      (dolist (key '(:ascii :unicode))
+        (when-let* ((text (plist-get plist key)))
+          (when (/= (string-width text) width)
+            (error "Thread glyph `%s' must occupy %d columns"
+                   id width)))))))
 
 (defun tessera--set-thread-glyphs (symbol value)
   "Set thread glyph option SYMBOL to validated VALUE."
@@ -741,10 +832,7 @@ one.  Connectors cannot be hidden or use Nerd Icons.  See
 
 (defun tessera--set-month-glyphs (symbol value)
   "Set month glyph option SYMBOL to validated VALUE."
-  (tessera--validate-glyph-overrides
-   tessera--month-glyph-defaults value 2)
-  (set-default symbol value)
-  (tessera--run-glyph-change-functions symbol))
+  (tessera--set-glyphs symbol value tessera--month-glyph-defaults))
 
 (defcustom tessera-month-glyphs nil
   "Overrides for glyphs used by month grouping.
@@ -766,6 +854,8 @@ Use nonempty single-line text.  Narrow areas may clip this marker."
 (defvar tessera--nerd-icons-availability nil
   "Cached availability of the optional Nerd Icons library.")
 
+(defvar tessera-header-line-glyphs)
+
 ;;;###autoload
 (defun tessera-refresh-glyphs ()
   "Validate glyph settings and redraw all active Tessera views.
@@ -780,8 +870,55 @@ installing the library or changing `load-path'."
   (dolist (option '(tessera-glyph-style tessera-glyph-color
                                         tessera-entry-ellipsis))
     (tessera--validate-glyph-appearance option (symbol-value option)))
+  (tessera--header-line-validate-glyphs tessera-header-line-glyphs)
   (setq tessera--nerd-icons-availability nil)
   (tessera--run-glyph-change-functions nil))
+
+(defun tessera--entry-appearance (&optional threaded width copy)
+  "Return a snapshot of shared Tessera entry appearance settings.
+Include thread options when THREADED is non-nil, the current buffer's
+window body width when WIDTH is non-nil, and copies of
+`custom-enabled-themes' and `face-remapping-alist' when COPY is
+non-nil."
+  (list (when-let* ((_ width)
+                    (window (get-buffer-window (current-buffer))))
+          (window-body-width window))
+        (if copy
+            (copy-sequence custom-enabled-themes)
+          custom-enabled-themes)
+        (if copy
+            (copy-tree face-remapping-alist)
+          face-remapping-alist)
+        tessera-entry-layout
+        tessera-glyph-style
+        tessera-glyph-color
+        tessera-entry-ellipsis
+        tessera-safe-gap
+        tessera-entry-left-padding
+        tessera-entry-right-padding
+        tessera-entry-top-padding
+        tessera-entry-bottom-padding
+        tessera-entry-segment-gap
+        tessera-flex-gap-min-width
+        tessera-month-glyphs
+        (and threaded
+             (list tessera-thread-outer-top-padding
+                   tessera-thread-outer-bottom-padding
+                   tessera-thread-inner-top-padding
+                   tessera-thread-inner-bottom-padding
+                   tessera-thread-glyphs))))
+
+(defun tessera--glyph-option-relevant-p
+    (option own-option &optional threaded)
+  "Return non-nil when glyph OPTION affects a view with OWN-OPTION.
+Include `tessera-thread-glyphs' when THREADED is non-nil."
+  (or (null option)
+      (eq option own-option)
+      (and threaded (eq option 'tessera-thread-glyphs))
+      (memq option '(tessera-month-glyphs
+                     tessera-entry-ellipsis
+                     tessera-glyph-style
+                     tessera-glyph-color))))
 
 ;;;; Backend validation and registration
 
@@ -798,10 +935,20 @@ installing the library or changing `load-path'."
   month-unread-p
   month-glyph
   month-warning-segment
-  month-goto)
+  month-goto
+  month-entry-start)
 
 (defvar tessera--entry-backends (make-hash-table :test #'eq)
   "Registered Tessera entry backends.")
+
+(defun tessera--refresh-backend-views
+    (backend mode refresh-fn &optional register-fn)
+  "Optionally re-register BACKEND and run REFRESH-FN in MODE buffers.
+Invoke REGISTER-FN only when non-nil and BACKEND is registered."
+  (when (and register-fn (gethash backend tessera--entry-backends))
+    (funcall register-fn))
+  (save-selected-window
+    (tessera--map-mode-buffers mode refresh-fn)))
 
 (defvar tessera--segment-properties
   '(:grow :min-width :max-width :truncate :priority :optional :point)
@@ -852,14 +999,14 @@ installing the library or changing `load-path'."
     (unless (memq align '(left center right))
       (error "Glyph slot `%s' has an invalid alignment" name))
     (tessera--ensure-list glyphs (format "Glyphs in slot `%s'" name))
-    (tessera--ensure-unique (mapcar #'car glyphs)
-                            (format "Glyphs in slot `%s'" name))
     (dolist (variant glyphs)
       (let* ((glyph (tessera--validate-glyph-variant variant name))
              (ascii (tessera-glyph-ascii glyph)))
         (when (> (string-width ascii) width)
           (error "Glyph variant `%s' exceeds slot `%s' width"
-                 (car variant) name))))))
+                 (car variant) name))))
+    (tessera--ensure-unique (mapcar #'car glyphs)
+                            (format "Glyphs in slot `%s'" name))))
 
 (defun tessera--reference-name (reference kind)
   "Return the name in REFERENCE, or report an invalid KIND reference."
@@ -891,7 +1038,7 @@ installing the library or changing `load-path'."
              (priority (plist-get properties :priority))
              (optional (plist-get properties :optional))
              (point (plist-get properties :point)))
-        (unless (memq grow '(nil t))
+        (unless (booleanp grow)
           (error "Segment reference `%s' has invalid :grow" name))
         (unless (or (null minimum) (natnump minimum))
           (error "Segment reference `%s' has invalid :min-width"
@@ -907,17 +1054,12 @@ installing the library or changing `load-path'."
           (error "Segment reference `%s' has invalid :truncate" name))
         (unless (or (null priority) (integerp priority))
           (error "Segment reference `%s' has invalid :priority" name))
-        (unless (memq optional '(nil t))
+        (unless (booleanp optional)
           (error "Segment reference `%s' has invalid :optional"
                  name))
-        (unless (memq point '(nil t))
+        (unless (booleanp point)
           (error "Segment reference `%s' has invalid :point"
                  name))))))
-
-(defun tessera--glyph-slot-reference-reserved-p (reference)
-  "Return non-nil when glyph slot REFERENCE reserves its space."
-  (and (consp reference)
-       (plist-get (cdr reference) :reserve)))
 
 (defun tessera--validate-glyph-slot-reference
     (reference names description)
@@ -932,7 +1074,7 @@ installing the library or changing `load-path'."
        tessera--glyph-slot-properties
        (format "Glyph slot reference `%s'" name))
       (dolist (property tessera--glyph-slot-properties)
-        (unless (memq (plist-get (cdr reference) property) '(nil t))
+        (unless (booleanp (plist-get (cdr reference) property))
           (error "Glyph slot reference `%s' has invalid %s"
                  name property))))))
 
@@ -1015,7 +1157,7 @@ DESCRIPTION identifies the layout in errors."
 (cl-defun tessera-entry-register
     (backend &key context segments glyph-slots layouts thread-layout
              month-date month-unread-p month-glyph
-             month-warning-segment month-goto)
+             month-warning-segment month-goto month-entry-start)
   "Register or replace entry BACKEND.
 
 CONTEXT is a function of an object, buffer, and window which returns
@@ -1029,6 +1171,8 @@ MONTH-WARNING-SEGMENT, and MONTH-GOTO expose native dates, unread
 state, status glyphs, the warning segment, and native positioning to
 month grouping.  MONTH-GOTO returns non-nil after successful
 positioning, or nil to fall back to the rendered entry's position.
+Optional MONTH-ENTRY-START receives an entry context and line start,
+returning the effective start position for month grouping.
 
 The new definition is installed only after it has been validated.
 Return BACKEND."
@@ -1038,7 +1182,7 @@ Return BACKEND."
     (error "Backend `%s' has an invalid context function" backend))
   (dolist (callback
            (list month-date month-unread-p month-glyph
-                 month-warning-segment month-goto))
+                 month-warning-segment month-goto month-entry-start))
     (unless (or (null callback) (functionp callback))
       (error "Backend `%s' has an invalid month callback" backend)))
   (tessera--validate-segments segments)
@@ -1069,7 +1213,8 @@ Return BACKEND."
             :month-unread-p month-unread-p
             :month-glyph month-glyph
             :month-warning-segment month-warning-segment
-            :month-goto month-goto)))
+            :month-goto month-goto
+            :month-entry-start month-entry-start)))
       (puthash backend definition tessera--entry-backends)))
   backend)
 
@@ -1110,10 +1255,6 @@ Treat the returned list as read-only; update this place with `setf'."
            (tessera-thread-context-reverse-path node) (reverse path))
      path))
 
-(defun tessera--thread-path-tail (context)
-  "Return CONTEXT's branch path in child-to-root order."
-  (tessera-thread-context-reverse-path context))
-
 (defun tessera-thread-context-key (context)
   "Return the fields affecting CONTEXT's displayed row, or nil.
 Counts affect the head only.  All ancestor branches affect the
@@ -1123,35 +1264,41 @@ displayed tree, including those outside the current window."
       (list first (tessera-thread-context-last context)
             (and first (tessera-thread-context-total context))
             (and first (tessera-thread-context-unread context))
-            (tessera--thread-path-tail context)))))
+            (tessera-thread-context-reverse-path context)))))
 
 (defun tessera-thread-context-key-equal-p (left right &optional cache)
   "Return non-nil when thread keys LEFT and RIGHT describe equal rows.
 CACHE, when non-nil, is an `eq' hash table shared by one refresh.
 Reuse ancestor comparisons for shared paths.  Discard CACHE before
 changing paths or starting another refresh."
-  (if (null cache)
-      (equal left right)
-    (and (equal (butlast left) (butlast right))
-         (let ((old (car (last left)))
-               (new (car (last right)))
-               (same t)
-               pending)
-           (while (and same (not (eq old new)))
-             (let ((known (gethash old cache)))
-               (cond
-                ((and known (eq new (car known)))
-                 (setq same (cdr known)
-                       new old))
-                ((and (consp old) (consp new)
-                      (eq (car old) (car new)))
-                 (push (cons old new) pending)
-                 (setq old (cdr old)
-                       new (cdr new)))
-                (t (setq same nil)))))
-           (dolist (pair pending)
-             (puthash (car pair) (cons (cdr pair) same) cache))
-           same))))
+  (cond
+   ((eq left right) t)
+   ((null cache) (equal left right))
+   ((or (null left) (null right)) nil)
+   (t
+    (pcase-let ((`(,l-first ,l-last ,l-total ,l-unread ,old) left)
+                (`(,r-first ,r-last ,r-total ,r-unread ,new) right))
+      (when (and (eq l-first r-first)
+                 (eq l-last r-last)
+                 (eql l-total r-total)
+                 (eql l-unread r-unread))
+        (let ((same t)
+              pending)
+          (while (and same (not (eq old new)))
+            (let ((known (gethash old cache)))
+              (cond
+               ((and known (eq new (car known)))
+                (setq same (cdr known)
+                      new old))
+               ((and (consp old) (consp new)
+                     (eq (car old) (car new)))
+                (push (cons old new) pending)
+                (setq old (cdr old)
+                      new (cdr new)))
+               (t (setq same nil)))))
+          (dolist (pair pending)
+            (puthash (car pair) (cons (cdr pair) same) cache))
+          same))))))
 
 (defun tessera-thread-build-contexts (entries)
   "Build shared thread contexts from ordered native ENTRIES.
@@ -1168,7 +1315,8 @@ from IDs to contexts with counts, branch paths, and boundaries."
         nodes)
     (dolist (entry entries)
       (pcase-let* ((`(,id ,parent-id ,unread ,visible) entry)
-                   (parent (gethash parent-id contexts))
+                   (parent (and parent-id
+                                (gethash parent-id contexts)))
                    (root (if parent
                              (tessera-thread-context-root parent)
                            id)))
@@ -1182,16 +1330,16 @@ from IDs to contexts with counts, branch paths, and boundaries."
                      :first (null parent))))
           (puthash id node contexts)
           (push node nodes))
-        (puthash root (1+ (gethash root totals 0)) totals)
+        (cl-incf (gethash root totals 0))
         (when unread
-          (puthash root (1+ (gethash root unreads 0)) unreads))
+          (cl-incf (gethash root unreads 0)))
         (when parent (puthash parent-id id last-child))
         (when visible (puthash root id last-visible))))
     (dolist (node (nreverse nodes))
       (let* ((id (tessera-thread-context-id node))
              (root (tessera-thread-context-root node))
              (parent-id (tessera-thread-context-parent node))
-             (parent (gethash parent-id contexts)))
+             (parent (and parent-id (gethash parent-id contexts))))
         (setf (tessera-thread-context-total node)
               (gethash root totals)
               (tessera-thread-context-unread node)
@@ -1205,15 +1353,43 @@ from IDs to contexts with counts, branch paths, and boundaries."
                        parent))))))
     contexts))
 
-(defun tessera-thread-count (context)
-  "Return the unread/total count of the thread in CONTEXT."
+(defun tessera-thread-count (context &optional face unread-face)
+  "Return the unread/total count of the thread in CONTEXT.
+Optional FACE and UNREAD-FACE override the read and unread faces."
   (when-let* ((thread (tessera-entry-context-thread context)))
     (propertize
      (format "%d/%d" (tessera-thread-context-unread thread)
              (tessera-thread-context-total thread))
      'face (if (> (tessera-thread-context-unread thread) 0)
-               'tessera-glyph-accent-face 'tessera-glyph-muted-face)
+               (or unread-face 'tessera-glyph-accent-face)
+             (or face 'tessera-glyph-muted-face))
      'help-echo "Unread / total, including folded messages")))
+
+(defun tessera--thread-tree-segment (context overflow-help)
+  "Return CONTEXT's bounded thread branches with OVERFLOW-HELP."
+  (let* ((window (tessera-entry-context-window context))
+         ;; Bound hidden buffers by the selected window's width.
+         (width (window-body-width window))
+         (text (tessera-thread-prefix context width)))
+    (when text
+      (propertize text 'tessera--overflow-help overflow-help))))
+
+(defun tessera--thread-overflow-help
+    (node contact subject &optional parent-contact)
+  "Format overflow hover help for thread NODE.
+CONTACT and SUBJECT describe NODE; optional PARENT-CONTACT names its
+parent."
+  (let ((parent (tessera-thread-context-parent node))
+        (subject (if (and (stringp subject)
+                          (not (string-empty-p subject)))
+                     subject
+                   "(no subject)")))
+    (format "%s\n%s\nDepth: %d\nReply to: %s"
+            contact subject
+            (length (tessera-thread-context-reverse-path node))
+            (if (and parent parent-contact)
+                (format "%s (#%s)" parent-contact parent)
+              (or parent "Root")))))
 
 (defun tessera--thread-leading-width
     (threads minimum face unread-face)
@@ -1263,7 +1439,7 @@ Reuse cached ancestor prefixes without retaining dead contexts."
            (remaining (- limit (length prefix)))
            (path (if (or (null pending) (<= remaining 0))
                      prefix
-                   (append prefix (seq-take pending remaining)))))
+                   (append prefix (take remaining pending)))))
       (puthash tail (cons limit path) cache)
       path)))
 
@@ -1277,11 +1453,31 @@ layout overlays; the context always retains its full ancestry."
   (unless (or (null width) (natnump width))
     (error "Thread prefix width must be a nonnegative integer"))
   (when-let* ((thread (tessera-entry-context-thread context))
-              (tail (tessera--thread-path-tail thread)))
+              (tail (tessera-thread-context-reverse-path thread)))
     (let* ((indent (+ 2 tessera-entry-segment-gap))
+           (unit (and width (tessera--entry-char-width context)))
+           (vertical
+            (when unit
+              (tessera-glyph-render
+               (tessera-glyph-resolve
+                'vertical tessera--thread-glyph-defaults
+                tessera-thread-glyphs)
+               context)))
+           (step
+            (when unit
+              (max 1
+                   (min (tessera--entry-pixel-width
+                         (make-string indent ?\s) context)
+                        (tessera--entry-pixel-width
+                         (concat vertical
+                                 (make-string (1- indent) ?\s))
+                         context)))))
            (path (if width
                      (tessera--thread-prefix-path
-                      tail (+ 2 (ceiling width indent)))
+                      tail
+                      (if unit
+                          (+ 2 (ceiling (* width unit) step))
+                        (+ 2 (ceiling width indent))))
                    (reverse tail)))
            (ancestors (butlast path))
            (branch
@@ -1291,11 +1487,13 @@ layout overlays; the context always retains its full ancestry."
               tessera--thread-glyph-defaults tessera-thread-glyphs)
              context))
            (vertical
-            (when (memq t ancestors)
-              (tessera-glyph-render
-               (tessera-glyph-resolve
-                'vertical tessera--thread-glyph-defaults
-                tessera-thread-glyphs) context))))
+            (or vertical
+                (when (memq t ancestors)
+                  (tessera-glyph-render
+                   (tessera-glyph-resolve
+                    'vertical tessera--thread-glyph-defaults
+                    tessera-thread-glyphs)
+                   context)))))
       (concat
        (mapconcat
         (lambda (continues)
@@ -1370,6 +1568,24 @@ RIGHT-OFFSET is a column count or a one-element pixel count list."
         (setq position next))))
   string)
 
+(defun tessera--display-string-width (string)
+  "Return STRING's column width, honoring `space' display specs."
+  (let ((pos 0)
+        (end (length string))
+        (width 0))
+    (while (< pos end)
+      (let* ((next (next-single-property-change
+                    pos 'display string end))
+             (display (get-text-property pos 'display string))
+             (spec (and (eq (car-safe display) 'space)
+                        (plist-get (cdr display) :width))))
+        (cl-incf width
+                 (if (numberp spec)
+                     spec
+                   (string-width string pos next)))
+        (setq pos next)))
+    width))
+
 (defun tessera--string-pixel-width (string &optional buffer)
   "Measure STRING in pixels with BUFFER's display properties.
 BUFFER defaults to the current buffer.  Use the selected frame.
@@ -1410,6 +1626,15 @@ Keep measurement independent of line prefixes and line numbers."
                   'tessera--layout-space t)
     ""))
 
+(defun tessera--entry-char-width (context)
+  "Return graphical frame character width for CONTEXT, or nil."
+  (when-let* ((window (and context
+                           (tessera-entry-context-window context)))
+              ((window-live-p window))
+              (frame (window-frame window))
+              ((display-graphic-p frame)))
+    (frame-char-width frame)))
+
 (defun tessera--entry-pixel-width (text context)
   "Measure TEXT in graphical CONTEXT, or return nil on a terminal."
   (let ((window (tessera-entry-context-window context)))
@@ -1422,52 +1647,44 @@ Keep measurement independent of line prefixes and line numbers."
 (defun tessera--entry-text-width (text context)
   "Return TEXT's width in frame columns for CONTEXT."
   (if-let* ((pixels (tessera--entry-pixel-width text context)))
-      (ceiling pixels
-               (frame-char-width
-                (window-frame
-                 (tessera-entry-context-window context))))
+      (ceiling pixels (tessera--entry-char-width context))
     (string-width text)))
 
-(defun tessera--ellipsis (width)
-  "Return the configured truncation marker within WIDTH columns.
-Use a period if the marker's first character is too wide to fit."
-  (let ((text
-         (truncate-string-to-width tessera-entry-ellipsis width)))
-    (if (and (> width 0) (string-empty-p text)) "." text)))
+(defun tessera--combining-char-p (char)
+  "Return non-nil when CHAR is a combining or zero-width character."
+  (or (zerop (char-width char))
+      (memq (get-char-code-property char 'general-category)
+            '(Mn Me))))
+
+(defun tessera--fit-ellipsis (text width measure &optional props)
+  "Fit ellipsis TEXT within WIDTH using MEASURE and optional PROPS.
+Trim TEXT from the right without splitting combining clusters.
+Fall back to a period when nothing narrower fits, or to an empty
+string if even a period exceeds WIDTH."
+  (if (<= width 0)
+      ""
+    (let* ((base (if props
+                     (apply #'propertize text props)
+                   (copy-sequence text)))
+           (end (length base))
+           (ellipsis base))
+      (while (and (> end 0) (> (funcall measure ellipsis) width))
+        (setq end (1- end))
+        (while (and (> end 0)
+                    (tessera--combining-char-p (aref base end)))
+          (setq end (1- end)))
+        (setq ellipsis (substring base 0 end)))
+      (if (not (string-empty-p ellipsis))
+          ellipsis
+        (let ((dot (if props (apply #'propertize "." props) ".")))
+          (if (<= (funcall measure dot) width) dot ""))))))
 
 (defun tessera--truncate-string (string width method)
   "Truncate STRING to WIDTH columns according to METHOD."
-  (let ((natural-width (string-width string)))
-    (cond
-     ((or (>= width natural-width) (null method))
-      string)
-     ((<= width 0)
-      "")
-     ((eq method 'tail)
-      (truncate-string-to-width
-       string width nil nil (tessera--ellipsis width)))
-     (t
-      (let* ((ellipsis (tessera--ellipsis width))
-             (ellipsis-width (string-width ellipsis))
-             (content-width (max 0 (- width ellipsis-width))))
-        (if (<= width ellipsis-width)
-            (truncate-string-to-width ellipsis width)
-          (pcase method
-            ('head
-             (concat
-              ellipsis
-              (truncate-string-to-width
-               string natural-width (- natural-width content-width))))
-            ('middle
-             (let* ((left-width (/ (1+ content-width) 2))
-                    (right-width (- content-width left-width)))
-               (concat
-                (truncate-string-to-width string left-width)
-                ellipsis
-                (truncate-string-to-width
-                 string natural-width
-                 (- natural-width right-width)))))
-            (_ string))))))))
+  (if (memq method '(head middle tail))
+      (tessera--truncate-string-pixels
+       string width #'string-width nil method)
+    string))
 
 (defun tessera--truncate-string-pixels
     (string width &optional measure ending method natural-width)
@@ -1480,36 +1697,50 @@ METHOD is `head', `middle', or `tail' (the default).
 ENDING is supported only with tail truncation.
 NATURAL-WIDTH is STRING's already measured pixel width, if known."
   (setq measure (or measure #'tessera--string-pixel-width))
-  (if (<= (or natural-width (funcall measure string)) width)
-      string
-    (let ((ellipsis (copy-sequence
-                     (or ending tessera-entry-ellipsis)))
-          ranges fitted)
-      (if (and ending (not (string-empty-p ending)))
-          (let ((start 0))
-            ;; A smaller suffix font can make a longer prefix fit.
-            ;; Search each constant-property span separately, starting
-            ;; at the right, to retain the longest fitting prefix.
-            (while (< start (length string))
-              (let ((end (next-property-change
-                          start string (length string))))
-                (push (cons start end) ranges)
-                (setq start end))))
-        (setq ranges (list (cons 0 (length string))))
-        (when (> (length string) 0)
-          (add-text-properties
-           0 (length ellipsis) (text-properties-at 0 string)
-           ellipsis))
-        (while (and (> (funcall measure ellipsis) width)
-                    (> (length ellipsis) 0))
+  (cond
+   ((<= width 0) "")
+   ((<= (or natural-width (funcall measure string)) width) string)
+   (t
+    (let* ((dynamic-ending
+            (and ending (not (string-empty-p ending))))
+           (len (length string))
+           (limit (max 0 (1- len)))
+           ellipsis ranges fitted)
+      (cond
+       (dynamic-ending
+        (let ((start 0))
+          ;; A smaller suffix font can make a longer prefix fit.
+          ;; Search each constant-property span separately, starting
+          ;; at the right, to retain the longest fitting prefix.
+          (while (< start limit)
+            (let ((end (next-property-change start string limit)))
+              (push (cons start end) ranges)
+              (setq start end)))))
+       ((null ending)
+        (let ((face
+               (when (> len 0)
+                 (get-text-property
+                  (or (text-property-any
+                       0 len 'tessera--month-original t string)
+                      0)
+                  'face string))))
           (setq ellipsis
-                (substring ellipsis 0 (1- (length ellipsis)))))
-        (setq fitted ellipsis))
+                (tessera--fit-ellipsis
+                 tessera-entry-ellipsis width measure
+                 (and face (list 'face face)))
+                fitted ellipsis
+                ranges (unless (string-empty-p ellipsis)
+                         (list (cons 0 limit))))))
+       (t
+        (setq ellipsis ""
+              fitted ""
+              ranges (list (cons 0 limit)))))
       (while ranges
         (let* ((range (pop ranges))
-               (low (car range))
+               (span-start (car range))
+               (low span-start)
                (high (cdr range))
-               (suffix (if ending
+               (suffix (if dynamic-ending
                            (apply #'propertize ending
                                   (text-properties-at low string))
                          ellipsis))
@@ -1519,21 +1750,44 @@ NATURAL-WIDTH is STRING's already measured pixel width, if known."
                    (candidate
                     (pcase method
                       ('head
-                       (concat suffix (substring string (- middle))))
+                       (let ((start (- len middle)))
+                         (while (and (< start len)
+                                     (tessera--combining-char-p
+                                      (aref string start)))
+                           (setq start (1+ start)))
+                         (concat suffix (substring string start))))
                       ('middle
-                       (concat (substring string 0 (/ (1+ middle) 2))
-                               suffix
-                               (substring
-                                string
-                                (- (length string) (/ middle 2)))))
-                      (_ (concat (substring string 0 middle)
-                                 suffix)))))
-              (if (<= (funcall measure candidate) width)
-                  (setq low middle match candidate)
-                (setq high (1- middle)))))
+                       (let ((left (/ (1+ middle) 2))
+                             (right (- len (/ middle 2))))
+                         (while (and (> left 0) (< left len)
+                                     (tessera--combining-char-p
+                                      (aref string left)))
+                           (setq left (1- left)))
+                         (while (and (< right len)
+                                     (tessera--combining-char-p
+                                      (aref string right)))
+                           (setq right (1+ right)))
+                         (concat (substring string 0 left)
+                                 suffix
+                                 (substring string right))))
+                      (_
+                       (let ((end middle))
+                         (while (and (> end 0) (< end len)
+                                     (tessera--combining-char-p
+                                      (aref string end)))
+                           (setq end (1- end)))
+                         (unless (and dynamic-ending
+                                      (<= end span-start))
+                           (concat (substring string 0 end)
+                                   suffix)))))))
+              (cond
+               ((null candidate) (setq low middle))
+               ((<= (funcall measure candidate) width)
+                (setq low middle match candidate))
+               (t (setq high (1- middle))))))
           (when match
             (setq fitted match ranges nil))))
-      (or fitted ""))))
+      (or fitted "")))))
 
 (defun tessera--prepare-hover (text)
   "Give each mouse-face span in TEXT a private face value.
@@ -1545,26 +1799,47 @@ or use `tessera-entry-hover-face'.  Preserve neutral separators."
         (end (length text))
         previous faces)
     (while (< position end)
-      (let* ((next (next-single-property-change
-                    position 'mouse-face text end))
-             (neighbor (if (and previous (not (eq previous 'default)))
-                           previous
-                         (and (< next end)
-                              (get-text-property
-                               next 'mouse-face text))))
-             (face (or (get-text-property position 'mouse-face text)
-                       (and (not (eq neighbor 'default)) neighbor)
-                       'tessera-entry-hover-face))
-             (private
-              (if (eq face 'default)
-                  face
-                (or (cdr (assq face faces))
-                    (let ((copy (if (consp face) (copy-tree face)
-                                  (list face))))
-                      (push (cons face copy) faces)
-                      copy)))))
-        (put-text-property position next 'mouse-face private text)
-        (setq previous face position next))))
+      (let ((next
+             (min (next-single-property-change
+                   position 'mouse-face text end)
+                  (next-single-property-change
+                   position 'tessera--layout-space text end))))
+        (if (get-text-property position 'tessera--layout-space text)
+            (setq previous nil
+                  faces nil)
+          (let* ((explicit
+                  (get-text-property position 'mouse-face text))
+                 (lookahead
+                  (and (null explicit) (null previous) (< next end)
+                       (not (get-text-property
+                             next 'tessera--layout-space text))
+                       (get-text-property next 'mouse-face text)))
+                 (face
+                  (or explicit
+                      previous
+                      (and lookahead
+                           (not (eq lookahead 'default))
+                           (not (equal lookahead '(:inherit nil)))
+                           lookahead)
+                      'tessera-entry-hover-face))
+                 (neutral (or (eq face 'default)
+                              (equal face '(:inherit nil))))
+                 (private
+                  (cond
+                   ((eq face 'default) face)
+                   (neutral (copy-tree face))
+                   (t
+                    (with-memoization (alist-get face faces)
+                      (if (consp face)
+                          (copy-tree face)
+                        (list face)))))))
+            (put-text-property
+             position next 'mouse-face private text)
+            (if neutral
+                (setq previous nil
+                      faces nil)
+              (setq previous face))))
+        (setq position next))))
   text)
 
 ;;;; Glyph rendering
@@ -1626,11 +1901,6 @@ or use `tessera-entry-hover-face'.  Preserve neutral separators."
                 text))
           (error nil))))))
 
-(defun tessera--glyph-text (glyph context)
-  "Return the best available text for GLYPH in CONTEXT."
-  (tessera--glyph-text-for-frame
-   glyph (tessera--glyph-frame context)))
-
 (defun tessera--glyph-text-for-frame (glyph frame)
   "Return the preferred representation of GLYPH for FRAME."
   (let ((ascii (tessera-glyph-ascii glyph)))
@@ -1654,20 +1924,19 @@ or use `tessera-entry-hover-face'.  Preserve neutral separators."
    ((stringp tessera-glyph-color)
     `(:foreground ,tessera-glyph-color))))
 
-(defun tessera--glyph-hover-color-face (face context)
-  "Return a foreground-only hover FACE for CONTEXT."
+(defun tessera--face-foreground-spec (face frame)
+  "Return a foreground-only face spec for FACE on FRAME."
   (if (symbolp face)
-      `(:foreground
-        ,(face-attribute face :foreground
-                         (tessera--glyph-frame context) 'default))
+      `(:foreground ,(face-attribute face :foreground frame 'default))
     face))
 
 (defun tessera--apply-glyph-color (text glyph context)
   "Apply GLYPH color and metadata to TEXT in CONTEXT."
   (let* ((face (tessera--glyph-color-face glyph))
-         (hover-face (and face
-                          (tessera--glyph-hover-color-face
-                           face context))))
+         (hover-face
+          (and face
+               (tessera--face-foreground-spec
+                face (tessera--glyph-frame context)))))
     (put-text-property 0 (length text) 'tessera-glyph t text)
     (when face
       (add-face-text-property 0 (length text) face t text)
@@ -1678,18 +1947,17 @@ or use `tessera-entry-hover-face'.  Preserve neutral separators."
 
 (defun tessera--apply-glyph-interaction (text properties glyph)
   "Apply variant PROPERTIES for GLYPH to TEXT."
-  (let ((color-face (tessera--glyph-color-face glyph)))
-    (dolist (entry tessera--glyph-interaction-properties)
-      (let ((keyword (car entry))
-            (property (cdr entry)))
-        (when (plist-member properties keyword)
-          (let ((value (plist-get properties keyword)))
-            (when (and value
-                       (eq property 'mouse-face)
-                       color-face)
-              (setq value (list value color-face)))
-            (put-text-property
-             0 (length text) property value text))))))
+  (when properties
+    (let ((color-face (tessera--glyph-color-face glyph)))
+      (cl-loop for (keyword value) on properties by #'cddr
+               for property = (alist-get
+                               keyword
+                               tessera--glyph-interaction-properties)
+               when property do
+               (when (and value (eq property 'mouse-face) color-face)
+                 (setq value (list value color-face)))
+               (put-text-property
+                0 (length text) property value text))))
   text)
 
 (defun tessera-glyph-render (glyph context &optional properties)
@@ -1712,7 +1980,9 @@ render as an empty string."
   "Render validated GLYPH and interaction PROPERTIES in CONTEXT."
   (if (tessera-glyph-hidden glyph)
       ""
-    (let ((text (copy-sequence (tessera--glyph-text glyph context))))
+    (let ((text (copy-sequence
+                 (tessera--glyph-text-for-frame
+                  glyph (tessera--glyph-frame context)))))
       (tessera--apply-glyph-color text glyph context)
       (tessera--apply-glyph-interaction text properties glyph)
       (tessera--prepare-hover text))))
@@ -1774,12 +2044,7 @@ Return nil when the selector returns nil and OMIT-EMPTY is non-nil."
      (t
       (let* ((properties (cdr variant))
              (glyph (plist-get properties :glyph))
-             (text
-              (tessera--render-glyph
-               glyph context
-               (cl-loop for (key value) on properties by #'cddr
-                        unless (eq key :glyph)
-                        append (list key value))))
+             (text (tessera--render-glyph glyph context properties))
              (content-width (string-width text)))
         (when (> content-width
                  (tessera-glyph-slot-width slot))
@@ -1829,13 +2094,13 @@ keep their individual positions.  Each selector runs once."
               (cl-find name
                        (tessera--entry-backend-glyph-slots definition)
                        :key #'tessera-glyph-slot-name))
+             (props (cdr-safe reference))
              (text (tessera--render-glyph-slot
                     slot context
-                    (and (null align) (consp reference)
-                         (plist-get (cdr reference) :optional)))))
+                    (and (null align) (plist-get props :optional)))))
         (when text
           (cl-incf width (tessera-glyph-slot-width slot))
-          (when (tessera--glyph-slot-reference-reserved-p reference)
+          (when (plist-get props :reserve)
             (setq text (tessera--reserve-glyph-slot
                         slot text context)))
           (if (and align
@@ -1851,16 +2116,12 @@ keep their individual positions.  Each selector runs once."
              (rendered (if (eq align 'right)
                            (concat padding text)
                          (concat text padding)))
-             (window (tessera-entry-context-window context))
-             (frame (and (window-live-p window)
-                         (window-frame window))))
+             (unit (tessera--entry-char-width context)))
         (cons rendered
-              (if (and frame (display-graphic-p frame))
-                  (with-selected-frame frame
-                    (ceiling (tessera--string-pixel-width
-                              rendered
-                              (tessera-entry-context-buffer context))
-                             (frame-char-width)))
+              (if unit
+                  (ceiling
+                   (tessera--entry-pixel-width rendered context)
+                   unit)
                 width))))))
 
 (defun tessera--render-slot-group (references definition context)
@@ -1901,8 +2162,10 @@ DEFINITION supplies the backend warning selector."
     (unless (string-empty-p text)
       (remove-text-properties
        0 (length text)
-       '(keymap nil follow-link nil pointer nil mouse-face nil)
+       '(keymap nil follow-link nil pointer nil)
        text)
+      (put-text-property
+       0 (length text) 'mouse-face (list :inherit nil) text)
       (put-text-property 0 (length text) 'help-echo
                          "Missing or invalid date" text)
       (concat text (tessera--space 1)))))
@@ -1915,50 +2178,48 @@ DEFINITION supplies the backend warning selector."
            (provider
             (cdr (assq name
                        (tessera--entry-backend-segments definition))))
-           (value (funcall provider context))
-           (warning
-            (and tessera--month-enabled
-                 (tessera-entry-context-month-undated context)
-                 (tessera--month-warning-segment-p
-                  definition context name)
-                 (tessera--month-warning-prefix context))))
+           (value (funcall provider context)))
       (unless (or (null value) (stringp value))
         (error "Segment provider `%s' returned `%S'" name value))
       (when (and value (string-match-p "[\n\r]" value))
         (error "Segment provider `%s' returned multiline text" name))
       (when value
         (setq value (copy-sequence value))
-        (when warning
+        (when-let* ((_ tessera--month-enabled)
+                    (_ (tessera-entry-context-month-undated context))
+                    (_ (tessera--month-warning-segment-p
+                        definition context name))
+                    (warning (tessera--month-warning-prefix context)))
           (unless (string-empty-p value)
             (put-text-property
              0 1 'tessera--month-original t value))
           (setq value (concat warning value)))
-        (let* ((properties (and (consp reference) (cdr reference)))
-               (pixels (tessera--entry-pixel-width value context))
-               (width (if pixels
-                          (ceiling
-                           pixels (frame-char-width
-                                   (window-frame
-                                    (tessera-entry-context-window
-                                     context))))
-                        (string-width value)))
+        (let* ((properties (cdr-safe reference))
                (maximum (plist-get properties :max-width))
                (truncate (plist-get properties :truncate)))
-          (tessera--make-rendered-segment
-           :string value
-           :width width
-           :pixel-width pixels
-           :target-width (if (and maximum truncate)
-                             (min width maximum)
-                           width)
-           :grow (plist-get properties :grow)
-           :min-width (or (plist-get properties :min-width) 0)
-           :max-width maximum
-           :truncate truncate
-           :priority (or (plist-get properties :priority) 0)
-           :optional (plist-get properties :optional)
-           :point (plist-get properties :point)
-           :visible t))))))
+          (unless (or (string-empty-p value)
+                      (and maximum truncate (zerop maximum)))
+            (let* ((pixels (tessera--entry-pixel-width value context))
+                   (width
+                    (if pixels
+                        (ceiling
+                         pixels (tessera--entry-char-width context))
+                      (string-width value))))
+              (tessera--make-rendered-segment
+               :string value
+               :width width
+               :pixel-width pixels
+               :target-width (if (and maximum truncate)
+                                 (min width maximum)
+                               width)
+               :grow (plist-get properties :grow)
+               :min-width (or (plist-get properties :min-width) 0)
+               :max-width maximum
+               :truncate truncate
+               :priority (or (plist-get properties :priority) 0)
+               :optional (plist-get properties :optional)
+               :point (plist-get properties :point)
+               :visible t))))))))
 
 (defun tessera--render-segments (references definition context)
   "Render REFERENCES using DEFINITION and CONTEXT."
@@ -1986,7 +2247,7 @@ DEFINITION supplies the backend warning selector."
      tessera-entry-left-padding
      slot-width
      (if (and (> slot-width 0)
-              (tessera--visible-segments left))
+              (cl-some #'tessera--rendered-segment-visible left))
          tessera-entry-segment-gap
        0)
      (tessera--segments-width left)
@@ -1994,137 +2255,188 @@ DEFINITION supplies the backend warning selector."
      (tessera--segments-width right)
      tessera-entry-right-padding))
 
-(defun tessera--segments-by-priority (segments predicate)
-  "Return SEGMENTS matching PREDICATE from low to high priority."
-  (cl-stable-sort
-   (cl-remove-if-not predicate (copy-sequence segments))
-   #'<
-   :key #'tessera--rendered-segment-priority))
+(defun tessera--segments-by-priority
+    (segments predicate &optional reverse)
+  "Return SEGMENTS matching PREDICATE sorted by priority.
+Order from low to high priority unless REVERSE is non-nil."
+  (sort (cl-remove-if-not predicate segments)
+        :key #'tessera--rendered-segment-priority
+        :lessp #'< :reverse reverse))
 
 (defun tessera--shrink-segments (segments overflow predicate)
   "Shrink SEGMENTS by up to OVERFLOW columns when PREDICATE allows it.
 Return the number of columns still overflowing."
-  (dolist (segment (tessera--segments-by-priority segments predicate))
-    (when (> overflow 0)
-      (let* ((target (tessera--rendered-segment-target-width segment))
-             (minimum (min target
-                           (tessera--rendered-segment-min-width
-                            segment)))
-             (reduction (min overflow (- target minimum))))
-        (setf (tessera--rendered-segment-target-width segment)
-              (- target reduction))
-        (setq overflow (- overflow reduction)))))
+  (when (> overflow 0)
+    (cl-loop for segment
+             in (tessera--segments-by-priority segments predicate)
+             while (> overflow 0)
+             do
+             (let* ((target
+                     (tessera--rendered-segment-target-width segment))
+                    (minimum (min target
+                                  (tessera--rendered-segment-min-width
+                                   segment)))
+                    (reduction (min overflow (- target minimum))))
+               (setf (tessera--rendered-segment-target-width segment)
+                     (- target reduction))
+               (cl-decf overflow reduction))))
   overflow)
+
+(defun tessera--segment-desired-width (segment)
+  "Return SEGMENT's unshrunk target width."
+  (let ((natural (tessera--rendered-segment-width segment))
+        (maximum (tessera--rendered-segment-max-width segment)))
+    (if (and maximum (tessera--rendered-segment-truncate segment))
+        (min natural maximum)
+      natural)))
 
 (defun tessera--grow-segments (segments spare-width)
   "Give visible growing SEGMENTS up to SPARE-WIDTH columns."
-  (dolist (segment
-           (cl-stable-sort
-            (cl-remove-if-not
-             (lambda (candidate)
-               (and (tessera--rendered-segment-visible candidate)
-                    (tessera--rendered-segment-grow candidate)))
-             (copy-sequence segments))
-            #'>
-            :key #'tessera--rendered-segment-priority))
-    (when (> spare-width 0)
-      (let* ((target (tessera--rendered-segment-target-width segment))
-             (natural (tessera--rendered-segment-width segment))
-             (maximum (tessera--rendered-segment-max-width segment))
-             (desired
-              (if (and maximum
-                       (tessera--rendered-segment-truncate segment))
-                  (min natural maximum)
-                natural))
-             (increase (min spare-width (- desired target))))
-        (setf (tessera--rendered-segment-target-width segment)
-              (+ target increase))
-        (setq spare-width (- spare-width increase)))))
+  (when (> spare-width 0)
+    (cl-loop for segment in
+             (tessera--segments-by-priority
+              segments
+              (lambda (candidate)
+                (and (tessera--rendered-segment-visible candidate)
+                     (tessera--rendered-segment-grow candidate)
+                     (< (tessera--rendered-segment-target-width
+                         candidate)
+                        (tessera--segment-desired-width candidate))))
+              t)
+             while (> spare-width 0)
+             do
+             (let* ((target
+                     (tessera--rendered-segment-target-width segment))
+                    (desired (tessera--segment-desired-width segment))
+                    (increase (min spare-width (- desired target))))
+               (setf (tessera--rendered-segment-target-width segment)
+                     (+ target increase))
+               (cl-decf spare-width increase))))
   spare-width)
 
 (defun tessera--allocate-segment-widths
     (left right slot-width available-width)
   "Fit LEFT and RIGHT segments beside SLOT-WIDTH in AVAILABLE-WIDTH."
   (let* ((segments (append left right))
-         (overflow
-          (max 0
-               (- (tessera--single-line-width left right slot-width)
-                  available-width))))
-    (setq overflow
-          (tessera--shrink-segments
-           segments overflow
-           (lambda (segment)
-             (and (tessera--rendered-segment-visible segment)
-                  (tessera--rendered-segment-grow segment)
-                  (tessera--rendered-segment-truncate segment)))))
-    (dolist (segment
-             (tessera--segments-by-priority
-              segments
-              (lambda (candidate)
-                (and (tessera--rendered-segment-visible candidate)
-                     (tessera--rendered-segment-optional
-                      candidate)))))
-      (when (> overflow 0)
-        (setf (tessera--rendered-segment-visible segment) nil)
+         (used (tessera--single-line-width left right slot-width))
+         (overflow (max 0 (- used available-width))))
+    (when (> overflow 0)
+      (cl-labels
+          ((hide-empty ()
+             (let (hid)
+               (dolist (segment segments)
+                 (when (and
+                        (tessera--rendered-segment-visible segment)
+                        (tessera--rendered-segment-truncate segment)
+                        (> (tessera--rendered-segment-width segment)
+                           0)
+                        (zerop
+                         (tessera--rendered-segment-target-width
+                          segment)))
+                   (setf (tessera--rendered-segment-visible segment)
+                         nil)
+                   (setq hid t)))
+               (when hid
+                 (setq overflow
+                       (max 0
+                            (- (tessera--single-line-width
+                                left right slot-width)
+                               available-width))))
+               hid))
+           (regrow ()
+             (when (= overflow 0)
+               (tessera--grow-segments
+                segments
+                (- available-width
+                   (tessera--single-line-width
+                    left right slot-width))))))
         (setq overflow
-              (max 0 (- (tessera--single-line-width
-                         left right slot-width)
-                        available-width)))))
-    (when (= overflow 0)
-      (tessera--grow-segments
-       segments
-       (- available-width
-          (tessera--single-line-width left right slot-width))))
-    (tessera--shrink-segments
-     segments overflow
-     (lambda (segment)
-       (and (tessera--rendered-segment-visible segment)
-            (tessera--rendered-segment-truncate segment))))))
+              (tessera--shrink-segments
+               segments overflow
+               (lambda (segment)
+                 (and (tessera--rendered-segment-visible segment)
+                      (tessera--rendered-segment-grow segment)
+                      (tessera--rendered-segment-truncate segment)))))
+        (when (> overflow 0)
+          (cl-loop for segment in
+                   (tessera--segments-by-priority
+                    segments
+                    (lambda (candidate)
+                      (and (tessera--rendered-segment-visible
+                            candidate)
+                           (tessera--rendered-segment-optional
+                            candidate))))
+                   while (> overflow 0)
+                   do (setf (tessera--rendered-segment-visible
+                             segment)
+                            nil)
+                   (setq used (tessera--single-line-width
+                               left right slot-width)
+                         overflow (max 0 (- used available-width)))))
+        (regrow)
+        (let ((reclaimed (hide-empty)))
+          (when (> overflow 0)
+            (cl-loop for segment in
+                     (tessera--segments-by-priority
+                      segments
+                      (lambda (candidate)
+                        (and (tessera--rendered-segment-visible
+                              candidate)
+                             (tessera--rendered-segment-truncate
+                              candidate))))
+                     while (> overflow 0)
+                     do (setq overflow
+                              (tessera--shrink-segments
+                               (list segment) overflow #'identity))
+                     (when (hide-empty)
+                       (setq reclaimed t))))
+          (when reclaimed
+            (regrow)))))))
 
 (defun tessera--render-segment-group (segments &optional context)
   "Return visible SEGMENTS as one rendered string.
 Graphical CONTEXT supplies pixel measurements for truncation."
-  (mapconcat
-   (lambda (segment)
-     (let* ((window (and context
-                         (tessera-entry-context-window context)))
-            (unit (and (window-live-p window)
-                       (display-graphic-p (window-frame window))
-                       (frame-char-width (window-frame window))))
-            (method (tessera--rendered-segment-truncate segment))
-            (text
-             (copy-sequence
-              (if (and unit method
-                       (< (tessera--rendered-segment-target-width
-                           segment)
-                          (tessera--rendered-segment-width segment)))
-                  (tessera--truncate-string-pixels
-                   (tessera--rendered-segment-string segment)
-                   (* unit
-                      (tessera--rendered-segment-target-width
-                       segment))
-                   (lambda (text)
-                     (tessera--entry-pixel-width text context))
-                   nil method
-                   (tessera--rendered-segment-pixel-width segment))
-                (if unit
-                    (tessera--rendered-segment-string segment)
-                  (tessera--truncate-string
-                   (tessera--rendered-segment-string segment)
-                   (tessera--rendered-segment-target-width segment)
-                   method))))))
-       (when (and (tessera--rendered-segment-point segment)
-                  (not (string-empty-p text)))
-         (let ((position
-                (or (text-property-any
-                     0 (length text) 'tessera--month-original t text)
-                    0)))
-           (when (< position (length text))
-             (put-text-property
-              position (1+ position) 'tessera-entry-point t text))))
-       (tessera--prepare-hover text)))
-   (tessera--visible-segments segments)
-   (tessera--space tessera-entry-segment-gap)))
+  (let ((unit (tessera--entry-char-width context))
+        parts)
+    (dolist (segment (tessera--visible-segments segments))
+      (let* ((method (tessera--rendered-segment-truncate segment))
+             (raw (tessera--rendered-segment-string segment))
+             (target (tessera--rendered-segment-target-width segment))
+             (text
+              (copy-sequence
+               (cond
+                ((and unit method
+                      (< target
+                         (tessera--rendered-segment-width segment)))
+                 (tessera--truncate-string-pixels
+                  raw (* unit target)
+                  (lambda (value)
+                    (tessera--entry-pixel-width value context))
+                  nil method
+                  (tessera--rendered-segment-pixel-width segment)))
+                (unit raw)
+                (method
+                 (let ((truncated
+                        (tessera--truncate-string
+                         raw target method)))
+                   (setf (tessera--rendered-segment-target-width
+                          segment)
+                         (tessera--display-string-width truncated))
+                   truncated))
+                (t raw)))))
+        (if (string-empty-p text)
+            (setf (tessera--rendered-segment-visible segment) nil)
+          (when (tessera--rendered-segment-point segment)
+            (let ((position
+                   (or (text-property-any
+                        0 (length text) 'tessera--month-original t
+                        text)
+                       0)))
+              (put-text-property
+               position (1+ position) 'tessera-entry-point t text)))
+          (push (tessera--prepare-hover text) parts))))
+    (mapconcat #'identity (nreverse parts)
+               (tessera--space tessera-entry-segment-gap))))
 
 (defun tessera--segment-group-pixel-width (segments text context)
   "Measure SEGMENTS' TEXT in CONTEXT, reusing natural pixel widths."
@@ -2158,15 +2470,16 @@ Graphical CONTEXT supplies pixel measurements for truncation."
          (background
           (face-attribute 'default :background frame 'default))
          (warning-rgb
-          (and (stringp warning) (color-name-to-rgb warning)))
+          (and (stringp warning) (color-name-to-rgb warning frame)))
          (background-rgb
           (and (stringp background)
-               (color-name-to-rgb background))))
+               (color-name-to-rgb background frame))))
     (when (and warning-rgb background-rgb)
-      (apply #'color-rgb-to-hex
-             (append (color-blend
-                      warning-rgb background-rgb 0.15)
-                     '(2))))))
+      (pcase-let ((`(,r ,g ,b)
+                   (cl-mapcar (lambda (fg bg)
+                                (+ (* fg 0.15) (* bg 0.85)))
+                              warning-rgb background-rgb)))
+        (color-rgb-to-hex r g b 2)))))
 
 (defun tessera--month-undated-faces (context)
   "Return missing-date faces for CONTEXT.
@@ -2191,48 +2504,56 @@ The tree provider supplies `tessera--overflow-help' for the ellipsis.
 Retain original columns and move a hidden navigation anchor onto the
 ellipsis.  Keep layout whitespace outside its mouse hover range.
 Graphical CONTEXT supplies pixel measurements for clipping."
-  (let* ((window (and context
-                      (tessera-entry-context-window context)))
-         (unit (and (window-live-p window)
-                    (display-graphic-p (window-frame window))
-                    (frame-char-width (window-frame window))))
-         (measure (if unit
-                      (lambda (text)
-                        (tessera--entry-pixel-width text context))
-                    #'string-width))
-         (help (and (> (length text) 0)
-                    (get-text-property
-                     0 'tessera--overflow-help text)))
-         (width (* (or unit 1) (max 1 width))))
-    (if (or (not help) (<= (funcall measure text) width))
-        text
-      (let* ((ellipsis
-              (propertize (tessera--ellipsis width)
-                          'tessera--overflow t
-                          'face 'tessera-glyph-muted-face
-                          'mouse-face (list 'tessera-entry-hover-face)
-                          'help-echo help))
-             (ellipsis (if unit
+  (if-let* ((_ (not (string-empty-p text)))
+            (help (get-text-property
+                   0 'tessera--overflow-help text)))
+      (let* ((unit (tessera--entry-char-width context))
+             (measure (if unit
+                          (lambda (value)
+                            (tessera--entry-pixel-width
+                             value context))
+                        #'tessera--display-string-width))
+             (columns (max 1 width))
+             (limit (* (or unit 1) columns))
+             (natural (funcall measure text)))
+        (if (<= natural limit)
+            text
+          (let* ((props
+                  (list 'face 'tessera-glyph-muted-face
+                        'mouse-face (list 'tessera-entry-hover-face)
+                        'help-echo help))
+                 (ellipsis
+                  (tessera--fit-ellipsis
+                   tessera-entry-ellipsis columns #'string-width
+                   (unless unit props)))
+                 (ellipsis
+                  (if unit
+                      (tessera--fit-ellipsis
+                       ellipsis limit measure props)
+                    ellipsis))
+                 (remaining (if (string-empty-p ellipsis)
+                                limit
+                              (- limit (funcall measure ellipsis))))
+                 (prefix (if (string-empty-p ellipsis)
+                             ""
                            (tessera--truncate-string-pixels
-                            ellipsis width measure "")
-                         ellipsis))
-             (remaining (- width (funcall measure ellipsis)))
-             (prefix (if unit
-                         (tessera--truncate-string-pixels
-                          text remaining measure "")
-                       (truncate-string-to-width text remaining))))
-        (when (and (tessera-entry-point text)
-                   (not (tessera-entry-point prefix)))
-          (when (string-empty-p ellipsis)
-            (setq ellipsis
-                  (propertize " " 'display '(space :width 0))))
-          (put-text-property 0 (length ellipsis)
-                             'tessera-entry-point t ellipsis))
-        (concat prefix
-                (funcall (if unit #'tessera--pixel-space
-                           #'tessera--space)
-                         (- remaining (funcall measure prefix)))
-                ellipsis)))))
+                            text remaining measure "" nil natural))))
+            (when (and (tessera-entry-point text)
+                       (not (tessera-entry-point prefix)))
+              (when (string-empty-p ellipsis)
+                (setq ellipsis
+                      (propertize " " 'display '(space :width 0))))
+              (put-text-property 0 (length ellipsis)
+                                 'tessera-entry-point t ellipsis))
+            (concat prefix
+                    (funcall (if unit #'tessera--pixel-space
+                               #'tessera--space)
+                             (- remaining
+                                (if (string-empty-p prefix)
+                                    0
+                                  (funcall measure prefix))))
+                    ellipsis))))
+    text))
 
 (defun tessera--render-line
     (slot-references left-references right-references
@@ -2245,15 +2566,19 @@ GLYPH-ALIGN optionally packs prefix icons within their fixed area.
 LEADING-REFERENCES replace those icons with segments.
 LEADING-WIDTH supplies the shared minimum width of that area."
   (let* ((window (tessera-entry-context-window context))
-         (slot-area (tessera--render-glyph-slots
-                     slot-references definition context glyph-align))
-         (leading (tessera--render-segments
-                   leading-references definition context))
-         (slot-area (if leading
-                        (cons (tessera--render-segment-group
-                               leading context)
-                              (tessera--segments-width leading))
-                      slot-area))
+         (body-width (and (window-live-p window)
+                          (window-body-width window)))
+         (unit (tessera--entry-char-width context))
+         (leading (and leading-references
+                       (tessera--render-segments
+                        leading-references definition context)))
+         (slot-area
+          (if leading
+              (cons (tessera--render-segment-group leading context)
+                    (tessera--segments-width leading))
+            (and slot-references
+                 (tessera--render-glyph-slots
+                  slot-references definition context glyph-align))))
          (minimum (if (functionp leading-width)
                       (funcall leading-width context)
                     (or leading-width 0)))
@@ -2263,17 +2588,11 @@ LEADING-WIDTH supplies the shared minimum width of that area."
                (tessera--segment-group-pixel-width
                 leading (car slot-area) context)))
          (padding
-          (if leading-pixels
-              (propertize
-               " " 'display
-               `(space :width
-                       (,(- (* slot-width
-                               (frame-char-width
-                                (window-frame window)))
-                            leading-pixels)))
-               'tessera--layout-space t)
+          (if (and leading-pixels unit)
+              (tessera--pixel-space
+               (- (* slot-width unit) leading-pixels))
             (tessera--space (- slot-width (or (cdr slot-area) 0)))))
-         (slots (if (eq glyph-align 'left)
+         (slots (if (and (not leading) (eq glyph-align 'left))
                     (concat (car slot-area) padding)
                   (concat padding (car slot-area))))
          (left
@@ -2282,9 +2601,9 @@ LEADING-WIDTH supplies the shared minimum width of that area."
          (right
           (tessera--render-segments
            right-references definition context)))
-    (when (window-live-p window)
+    (when body-width
       (tessera--allocate-segment-widths
-       left right slot-width (window-body-width window)))
+       left right slot-width body-width))
     (let* ((left-string (tessera--render-segment-group left context))
            (right-string
             (tessera--render-segment-group right context))
@@ -2295,28 +2614,23 @@ LEADING-WIDTH supplies the shared minimum width of that area."
            (margin (+ tessera-safe-gap
                       tessera-entry-right-padding))
            (right-offset
-            (if (and (window-live-p window)
-                     (display-graphic-p (window-frame window)))
-                (save-excursion
-                  (with-selected-window window
-                    ;; Fallback fonts need not occupy whole columns.
-                    (list (+ (* margin (frame-char-width))
-                             (tessera--segment-group-pixel-width
-                              right right-string context)))))
+            (if unit
+                ;; Fallback fonts need not occupy whole columns.
+                (list (+ (* margin unit)
+                         (tessera--segment-group-pixel-width
+                          right right-string context)))
               (+ margin (tessera--segments-width right))))
            (left-string
-            (if (window-live-p window)
+            (if body-width
                 (tessera--clip-thread-content
                  left-string
-                 (- (window-body-width window)
+                 (- body-width
                     tessera-safe-gap tessera-entry-left-padding
                     slot-width (if (string-empty-p slot-gap) 0
                                  tessera-entry-segment-gap)
                     tessera-flex-gap-min-width
                     (if (consp right-offset)
-                        (ceiling (car right-offset)
-                                 (frame-char-width
-                                  (window-frame window)))
+                        (ceiling (car right-offset) unit)
                       right-offset))
                  context)
               left-string))
@@ -2377,15 +2691,25 @@ LEADING-WIDTH supplies the shared minimum width of that area."
       (tessera--render-two-line layout definition context)
     (tessera--render-single-line layout definition context)))
 
+(defvar tessera--inert-keymap (make-sparse-keymap)
+  "Empty keymap blocking underlying buffer text-property keymaps.")
+
 (defun tessera--inert-layout-string (string)
   "Copy decorative STRING without changing its appearance on hover.
 An empty face blocks hover inherited from the underlying buffer.
+An empty keymap and `ignore' `follow-link' block keymaps and link
+clicks inherited from the underlying buffer.
 Keep each face span separate: Emacs paints an entire mouse-face
 span using the face of the character under the pointer."
   (let* ((text (tessera--add-default-property
                 (copy-sequence string) 'face 'default))
          (position 0)
          (end (length text)))
+    (add-text-properties
+     0 end
+     (list 'keymap tessera--inert-keymap
+           'follow-link #'ignore)
+     text)
     (while (< position end)
       (let ((next
              (next-single-property-change position 'face text end)))
@@ -2410,12 +2734,15 @@ span using the face of the character under the pointer."
   ;; line; making it invisible breaks backward visual-line motion.
   (let* ((prefix (tessera--inert-layout-string
                   (if (string-empty-p (or prefix "")) " " prefix)))
+         (prefix-length (length prefix))
          (position 0)
          (length (length rendered))
-         (content prefix)
-         (pending (tessera--padding-string tessera-entry-top-padding))
+         (content-parts (list prefix))
+         (content-length prefix-length)
+         (top (tessera--padding-string tessera-entry-top-padding))
+         (pending (and top (list top)))
          placements)
-    (put-text-property 0 (length prefix) 'display
+    (put-text-property 0 prefix-length 'display
                        '(space :width 0) prefix)
     (while (< position length)
       (let* ((space (get-text-property
@@ -2424,26 +2751,32 @@ span using the face of the character under the pointer."
                    position 'tessera--layout-space rendered length))
              (part (substring rendered position end)))
         (if space
-            (setq pending (concat pending part))
+            (push part pending)
           (when pending
             ;; Leading decoration precedes native control text too.
             ;; Otherwise its newline leaves a hidden visual row.
-            (push (list (if (= (length content) (length prefix))
+            (push (list (if (= content-length prefix-length)
                             0
-                          (length content))
-                        'before-string pending)
+                          content-length)
+                        'before-string
+                        (apply #'concat (nreverse pending)))
                   placements)
             (setq pending nil))
-          (setq content (concat content part)))
+          (push part content-parts)
+          (cl-incf content-length (length part)))
         (setq position end)))
     (when pending
-      (push (list (1- (length content)) 'after-string pending)
-            placements))
-    (put-text-property
-     0 1 'tessera--entry-layout
-     (list (nreverse placements) tessera-entry-bottom-padding)
-     content)
-    content))
+      (let ((text (apply #'concat (nreverse pending))))
+        (push (if (= content-length prefix-length)
+                  (list 0 'before-string text)
+                (list (1- content-length) 'after-string text))
+              placements)))
+    (let ((content (apply #'concat (nreverse content-parts))))
+      (put-text-property
+       0 1 'tessera--entry-layout
+       (list (nreverse placements) tessera-entry-bottom-padding)
+       content)
+      content)))
 
 (defun tessera-entry-render
     (backend object &optional window prefix)
@@ -2553,9 +2886,12 @@ on buffer text, and all decorative spaces live in overlay strings."
 
 ;;;; Month grouping
 
-(cl-defstruct tessera--month-entry
+(cl-defstruct (tessera--month-entry
+               (:constructor make-tessera--month-entry
+                             (&key start (row-start start)
+                                   end context)))
   "Record one rendered native entry and its buffer bounds."
-  start end context)
+  start row-start end context)
 
 (cl-defstruct tessera--month-unit
   "Record one entry or native thread used for month assignment."
@@ -2593,39 +2929,58 @@ on buffer text, and all decorative spaces live in overlay strings."
   "Invisibility symbol used for folded month bodies.")
 
 (defvar-local tessera--month-invisibility-installed nil
-  "Non-nil when Tessera added its month invisibility symbol.")
+  "Non-nil when Tessera added its month invisibility symbol.
+Set to `was-t' when `buffer-invisibility-spec' was t beforehand.")
 
 (defvar tessera--month-navigation nil
   "Dynamically non-nil while native month-aware navigation runs.")
 
-(defvar tessera--month-header-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map [down-mouse-1]
-                #'tessera--month-mouse-toggle)
-    (define-key map [mouse-1] #'tessera--month-mouse-toggle)
-    map)
-  "Mouse-only keymap installed on month heading surfaces.")
+(defvar-keymap tessera--month-header-map
+  :doc "Mouse-only keymap installed on month heading surfaces."
+  "<down-mouse-1>" #'tessera--month-mouse-toggle
+  "<mouse-1>" #'tessera--month-mouse-toggle)
 
 ;;;; Month display ownership
 
-(defun tessera--month-invisibility-present-p ()
-  "Return non-nil when the month category is already active."
-  (or (eq buffer-invisibility-spec t)
-      (memq tessera--month-invisibility
-            buffer-invisibility-spec)
-      (assq tessera--month-invisibility
-            buffer-invisibility-spec)))
+(defun tessera--month-any-folded-p (&optional buffer)
+  "Return non-nil when BUFFER has any folded month group."
+  (with-current-buffer (or buffer (current-buffer))
+    (and tessera--month-enabled tessera--month-groups
+         tessera--month-folds
+         (cl-some
+          (lambda (group)
+            (gethash (tessera--month-group-key group)
+                     tessera--month-folds))
+          tessera--month-groups))))
+
+(defun tessera--month-overlaps-current-entry-p (start end)
+  "Return non-nil when START..END overlaps the current entry."
+  (when-let* ((entry tessera--current-entry)
+              (entry-start (marker-position (nth 0 entry)))
+              (entry-end (marker-position (nth 1 entry))))
+    (and (< entry-start end) (< start entry-end))))
 
 (defun tessera--month-clear-display (&optional keep-entries)
   "Remove month overlays and restore decorations they suppressed.
 KEEP-ENTRIES retains cached groups, positions and their index."
   (dolist (overlay tessera--month-overlays)
-    (dolist (saved (overlay-get overlay 'tessera-month-suppressed))
-      (pcase-let ((`(,other ,property ,value) saved))
-        (when (and (overlay-buffer other)
-                   (null (overlay-get other property)))
-          (overlay-put other property value))))
-    (delete-overlay overlay))
+    (let ((clear-current
+           (and (overlay-buffer overlay)
+                (eq (overlay-get overlay 'tessera-month-overlay)
+                    'fold)
+                (tessera--month-overlaps-current-entry-p
+                 (overlay-start overlay) (overlay-end overlay)))))
+      (dolist (saved (overlay-get overlay 'tessera-month-suppressed))
+        (pcase-let ((`(,other ,property ,value) saved))
+          (when (and (overlay-buffer other)
+                     (null (overlay-get other property)))
+            (overlay-put other property value)
+            (when (tessera--month-overlaps-current-entry-p
+                   (overlay-start other) (overlay-end other))
+              (setq clear-current t)))))
+      (when clear-current
+        (tessera-entry-clear-current))
+      (delete-overlay overlay)))
   (setq tessera--month-overlays nil)
   (remove-hook 'window-size-change-functions
                #'tessera--month-window-change t)
@@ -2634,7 +2989,11 @@ KEEP-ENTRIES retains cached groups, positions and their index."
   (setq tessera--month-windows nil
         tessera--month-heading-appearance nil)
   (when tessera--month-invisibility-installed
-    (remove-from-invisibility-spec tessera--month-invisibility)
+    (when (listp buffer-invisibility-spec)
+      (remove-from-invisibility-spec tessera--month-invisibility)
+      (when (and (eq tessera--month-invisibility-installed 'was-t)
+                 (equal buffer-invisibility-spec '(t)))
+        (setq-local buffer-invisibility-spec t)))
     (setq tessera--month-invisibility-installed nil))
   (unless keep-entries
     (setq tessera--month-groups nil
@@ -2656,7 +3015,7 @@ Clear remembered fold state unless PRESERVE-STATE is non-nil."
 ENABLED controls grouping and warnings.  THREAD-DATE is `latest'
 or `root'.  Existing fold state is retained when grouping is only
 temporarily disabled."
-  (unless (memq thread-date '(latest root))
+  (unless (tessera--month-thread-date-p thread-date)
     (error "Invalid month thread date policy: %S" thread-date))
   (setq tessera--month-enabled enabled
         tessera--month-thread-date thread-date)
@@ -2666,32 +3025,43 @@ temporarily disabled."
 
 ;;;; Month entries and group construction
 
-(defun tessera--month-entry-at (position)
-  "Return the rendered entry context at POSITION, or nil."
-  (get-text-property position 'tessera-entry-context))
-
 (defun tessera--month-scan-entries ()
   "Return rendered entries in current buffer order."
-  (let (entries)
+  (let ((min-start (point-min))
+        entries)
     (save-excursion
       (goto-char (point-min))
       (while (< (point) (point-max))
-        (let* ((start (point))
-               (end (line-end-position))
-               (context (tessera--month-entry-at start))
-               (context-position
-                (and (null context)
-                     (next-single-property-change
-                      start 'tessera-entry-context nil end))))
-          (when (and context-position (< context-position end))
-            (setq context
-                  (tessera--month-entry-at context-position)))
-          (when context
-            (push (make-tessera--month-entry
-                   :start start
-                   :end (min (point-max) (1+ end))
-                   :context context)
-                  entries)))
+        (let ((start (point))
+              (end (pos-eol)))
+          (when-let* ((pos (text-property-not-all
+                            start end 'tessera-entry-context nil))
+                      (context (get-text-property
+                                pos 'tessera-entry-context)))
+            (let* ((definition
+                    (gethash (tessera-entry-context-backend context)
+                             tessera--entry-backends))
+                   (entry-start
+                    (and definition
+                         (tessera--entry-backend-month-entry-start
+                          definition)))
+                   (custom
+                    (and entry-start
+                         (save-excursion
+                           (funcall entry-start context start))))
+                   (effective
+                    (if (and (integerp custom)
+                             (<= min-start custom start))
+                        custom
+                      start))
+                   (entry-end (min (point-max) (1+ end))))
+              (push (make-tessera--month-entry
+                     :start effective
+                     :row-start start
+                     :end entry-end
+                     :context context)
+                    entries)
+              (setq min-start entry-end))))
         (forward-line 1)))
     (nreverse entries)))
 
@@ -2775,35 +3145,32 @@ change the unit's month."
   "Assign undated UNITS to an adjacent dated month.
 Prefer the preceding valid month.  Leading undated units use the
 first following valid month.  Return non-nil when any date exists."
-  (let (previous first-following)
+  (let (previous leading)
     (dolist (unit units)
-      (when (tessera--month-unit-key unit)
-        (unless first-following
-          (setq first-following
-                (tessera--month-unit-key unit)))
-        (setq previous (tessera--month-unit-key unit)))
-      (when previous
-        (setf (tessera--month-unit-key unit) previous)))
-    (when first-following
-      (dolist (unit units)
-        (unless (tessera--month-unit-key unit)
-          (setf (tessera--month-unit-key unit)
-                first-following)))
-      t)))
+      (if-let* ((key (tessera--month-unit-key unit)))
+          (progn
+            (when leading
+              (dolist (early leading)
+                (setf (tessera--month-unit-key early) key))
+              (setq leading nil))
+            (setq previous key))
+        (if previous
+            (setf (tessera--month-unit-key unit) previous)
+          (push unit leading))))
+    (and previous t)))
 
 (defun tessera--month-compatible-order-p (units)
   "Return non-nil when every month in UNITS is contiguous."
   (let ((seen (make-hash-table :test #'equal))
-        previous compatible)
-    (setq compatible t)
-    (dolist (unit units)
-      (let ((key (tessera--month-unit-key unit)))
-        (unless (equal key previous)
-          (when (gethash key seen)
-            (setq compatible nil))
-          (puthash key t seen)
-          (setq previous key))))
-    compatible))
+        previous)
+    (cl-loop for unit in units
+             for key = (tessera--month-unit-key unit)
+             unless (equal key previous) do
+             (when (gethash key seen)
+               (cl-return nil))
+             (puthash key t seen)
+             (setq previous key)
+             finally return t)))
 
 (defun tessera--month-build-groups (units)
   "Combine adjacent UNITS into month groups."
@@ -2816,29 +3183,28 @@ first following valid month.  Return non-nil when any date exists."
                 current
                 (make-tessera--month-group
                  :key key
-                 :time (encode-time
-                        0 0 0 1 (cadr key) (car key))
+                 :time (encode-time (list 0 0 0 1
+                                          (cadr key) (car key)))
                  :entries nil
                  :unread 0
                  :total 0)))
         (dolist (entry (tessera--month-unit-entries unit))
           (push entry (tessera--month-group-entries current)))
-        (setf (tessera--month-group-unread current)
-              (+ (tessera--month-group-unread current)
+        (cl-incf (tessera--month-group-unread current)
                  (tessera--month-unit-unread unit))
-              (tessera--month-group-total current)
-              (+ (tessera--month-group-total current)
-                 (tessera--month-unit-total unit)))))
+        (cl-incf (tessera--month-group-total current)
+                 (tessera--month-unit-total unit))))
     (when current (push current groups))
     (setq groups (nreverse groups))
     (dolist (group groups)
-      (let ((entries
-             (nreverse (tessera--month-group-entries group))))
+      (let* ((reversed (tessera--month-group-entries group))
+             (last-entry (car reversed))
+             (entries (nreverse reversed)))
         (setf (tessera--month-group-entries group) entries
               (tessera--month-group-start group)
               (tessera--month-entry-start (car entries))
               (tessera--month-group-end group)
-              (tessera--month-entry-end (car (last entries))))))
+              (tessera--month-entry-end last-entry))))
     groups))
 
 (defun tessera--month-update-entry (start rendered)
@@ -2867,22 +3233,27 @@ bounds and date.  Redisplay the retained groups after insertion."
 
 (defun tessera--month-prune-folds (groups)
   "Retain fold states only for current GROUPS."
-  (let ((old (or tessera--month-folds
-                 (make-hash-table :test #'equal)))
+  (let ((old tessera--month-folds)
         (fresh (make-hash-table :test #'equal)))
-    (dolist (group groups)
-      (let ((key (tessera--month-group-key group)))
-        (puthash key (and (gethash key old) t) fresh)))
+    (when old
+      (dolist (group groups)
+        (let ((key (tessera--month-group-key group)))
+          (when (gethash key old)
+            (puthash key t fresh)))))
     (setq tessera--month-folds fresh)))
 
-(defun tessera--month-group-at (&optional position)
-  "Return month group containing POSITION or point."
+(defun tessera--month-group-contains-p (group position)
+  "Return non-nil when month GROUP spans POSITION."
+  (and (<= (tessera--month-group-start group) position)
+       (< position (tessera--month-group-end group))))
+
+(defun tessera--month-group-at (&optional position groups)
+  "Return month group in GROUPS containing POSITION or point."
   (let ((position (or position (point))))
     (cl-find-if
      (lambda (group)
-       (and (<= (tessera--month-group-start group) position)
-            (< position (tessera--month-group-end group))))
-     tessera--month-groups)))
+       (tessera--month-group-contains-p group position))
+     (or groups tessera--month-groups))))
 
 (defun tessera--month-normalize-folds (groups)
   "Ensure at least one of GROUPS is expanded."
@@ -2892,65 +3263,39 @@ bounds and date.  Redisplay the retained groups after insertion."
                 (gethash (tessera--month-group-key group)
                          tessera--month-folds))
               groups))
-    (let ((group
-           (or (cl-find-if
-                (lambda (candidate)
-                  (and (<= (tessera--month-group-start candidate)
-                           (point))
-                       (< (point)
-                          (tessera--month-group-end candidate))))
-                groups)
-               (car groups))))
+    (let ((group (or (tessera--month-group-at (point) groups)
+                     (car groups))))
       (puthash (tessera--month-group-key group) nil
                tessera--month-folds))))
 
 ;;;; Month heading rendering
-
-(defun tessera--month-definition (group)
-  "Return the registered backend definition for GROUP."
-  (let* ((entry (car (tessera--month-group-entries group)))
-         (context (tessera--month-entry-context entry)))
-    (tessera--find-entry-backend
-     (tessera-entry-context-backend context))))
 
 (defun tessera--month-count-string (group &optional window)
   "Return collapsed count text for GROUP in optional WINDOW."
   (let* ((entry (car (tessera--month-group-entries group)))
          (context (copy-tessera-entry-context
                    (tessera--month-entry-context entry)))
-         (definition (tessera--month-definition group))
+         (definition (tessera--find-entry-backend
+                      (tessera-entry-context-backend context)))
          (provider
           (tessera--entry-backend-month-glyph definition)))
     (when provider
       (when window
         (setf (tessera-entry-context-window context) window))
-      (let* ((unread-glyph
-              (condition-case nil
-                  (funcall provider 'unread context)
-                (error nil)))
-             (read-glyph
-              (condition-case nil
-                  (funcall provider 'read context)
-                (error nil)))
-             (unread
-              (if (tessera-glyph-p unread-glyph)
-                  (tessera-glyph-render unread-glyph context)
-                ""))
-             (read
-              (if (tessera-glyph-p read-glyph)
-                  (tessera-glyph-render read-glyph context)
-                ""))
-             (read-count
-              (- (tessera--month-group-total group)
-                 (tessera--month-group-unread group))))
-        (concat unread
-                (unless (string-empty-p unread) " ")
-                (number-to-string
-                 (tessera--month-group-unread group))
-                (tessera--space tessera-month-count-gap)
-                read
-                (unless (string-empty-p read) " ")
-                (number-to-string read-count))))))
+      (let* ((unread (tessera--month-group-unread group))
+             (read (- (tessera--month-group-total group) unread)))
+        (mapconcat
+         (pcase-lambda (`(,kind . ,count))
+           (let* ((glyph (condition-case nil
+                             (funcall provider kind context)
+                           (error nil)))
+                  (icon (if (tessera-glyph-p glyph)
+                            (tessera-glyph-render glyph context)
+                          "")))
+             (concat icon (unless (string-empty-p icon) " ")
+                     (number-to-string count))))
+         `((unread . ,unread) (read . ,read))
+         (tessera--space tessera-month-count-gap))))))
 
 (defun tessera--month-style-text (text face)
   "Return a copy of TEXT styled with month FACE.
@@ -2983,7 +3328,7 @@ WINDOW, when non-nil, supplies the display context for count glyphs."
                 statistics 'tessera-month-statistics-face)))
          (measure (if pixelwise
                       #'tessera--string-pixel-width
-                    #'string-width))
+                    #'tessera--display-string-width))
          (space (if pixelwise
                     #'tessera--pixel-space
                   #'tessera--space))
@@ -3044,8 +3389,7 @@ WINDOW, when non-nil, supplies the display context for count glyphs."
       (funcall space safe-gap))
      surface
      (tessera--inert-layout-string
-      (funcall space safe-gap))
-     "\n"
+      (concat (funcall space safe-gap) "\n"))
      (or (tessera--padding-string
           tessera-month-bottom-padding)
          ""))))
@@ -3073,10 +3417,13 @@ Use a default width when WINDOW is nil and the buffer is hidden."
 (defun tessera--month-suppress-overlay-strings (start end fold)
   "Hide decorative overlay strings between START and END.
 Remember them on FOLD for exact restoration."
+  ;; Restore styled strings before a fold suppresses them.  A
+  ;; later highlight move cannot restore a suppressed property.
+  (when (tessera--month-overlaps-current-entry-p start end)
+    (tessera-entry-clear-current))
   (let (saved)
     (dolist (overlay (overlays-in start end))
-      (unless (or (eq overlay fold)
-                  (overlay-get overlay 'tessera-month-overlay))
+      (unless (overlay-get overlay 'tessera-month-overlay)
         (dolist (property '(before-string after-string))
           (when-let* ((value (overlay-get overlay property)))
             (push (list overlay property value) saved)
@@ -3089,13 +3436,18 @@ Remember them on FOLD for exact restoration."
     (puthash key nil tessera--month-folds)
     (tessera--month-redisplay)))
 
+(defun tessera--month-visible-position (start end)
+  "Return the first non-invisible position in [START, END), or nil."
+  (while (and (< start end) (invisible-p start))
+    (setq start (next-single-char-property-change
+                 start 'invisible nil end)))
+  (when (< start end) start))
+
 (defun tessera--month-group-anchor (group)
-  "Return GROUP's first position visible to redisplay."
-  (let ((position (tessera--month-group-start group))
-        (end (tessera--month-group-end group)))
-    (while (and (< position end) (invisible-p position))
-      (setq position (next-char-property-change position end)))
-    (if (< position end) position (point-max))))
+  "Return GROUP's first position visible to redisplay, or nil."
+  (tessera--month-visible-position
+   (tessera--month-group-start group)
+   (tessera--month-group-end group)))
 
 (defun tessera--month-install-fold (group)
   "Install a folding overlay for collapsed GROUP."
@@ -3118,32 +3470,34 @@ Remember them on FOLD for exact restoration."
   "Install heading surfaces for GROUPS in WINDOW."
   (let ((surfaces (make-hash-table :test #'eql))
         (anchor (point-max))
-        anchors)
+        (next-start (point-max)))
     ;; A reverse pass shares the next visible anchor across folds.
     ;; Prepending headings retains their native buffer order.
     (dolist (group (reverse groups))
+      (when-let* ((after (tessera--month-visible-position
+                          (tessera--month-group-end group)
+                          next-start)))
+        (setq anchor after))
       (let* ((key (tessera--month-group-key group))
              (collapsed (gethash key tessera--month-folds))
              (item (tessera--month-header-string
                     group collapsed window)))
         (unless collapsed
-          (setq anchor (tessera--month-group-anchor group)))
-        (unless (gethash anchor surfaces)
-          (push anchor anchors))
-        (puthash anchor
-                 (cons item (gethash anchor surfaces))
-                 surfaces)))
-    (dolist (anchor anchors)
-      (let* ((items (gethash anchor surfaces))
-             (header (make-overlay anchor anchor nil nil t)))
-        (push header tessera--month-overlays)
-        (overlay-put header 'tessera-month-overlay 'header)
-        (overlay-put header 'window window)
-        ;; Entry layout overlays use priority 1 so that their
-        ;; padding follows boundary headings at the same anchor.
-        (overlay-put header 'priority 0)
-        (overlay-put header 'before-string
-                     (apply #'concat items))))))
+          (when-let* ((visible (tessera--month-group-anchor group)))
+            (setq anchor visible)))
+        (push item (gethash anchor surfaces)))
+      (setq next-start (tessera--month-group-start group)))
+    (maphash
+     (lambda (position items)
+       (let ((header (make-overlay position position nil nil t)))
+         (push header tessera--month-overlays)
+         (overlay-put header 'tessera-month-overlay 'header)
+         (overlay-put header 'window window)
+         ;; Entry layout overlays use priority 1 so that their
+         ;; padding follows boundary headings at the same anchor.
+         (overlay-put header 'priority 0)
+         (overlay-put header 'before-string (apply #'concat items))))
+     surfaces)))
 
 (defun tessera--month-window-state ()
   "Return the current heading windows and their display dimensions."
@@ -3154,15 +3508,16 @@ Remember them on FOLD for exact restoration."
            (frame-char-width (window-frame window))))
    (get-buffer-window-list (current-buffer) nil t)))
 
-(defun tessera--month-heading-appearance ()
-  "Return options affecting only month heading presentation."
-  (list tessera-month-format tessera-month-left-padding
-        tessera-month-right-padding tessera-month-top-padding
-        tessera-month-bottom-padding tessera-month-count-gap
-        (copy-tree face-remapping-alist)))
+(defun tessera--month-heading-appearance (&optional copy)
+  "Return options affecting only month heading presentation.
+Deep-copy `face-remapping-alist' only when COPY is non-nil."
+  (nconc (mapcar #'symbol-value tessera--month-heading-options)
+         (list (if copy (copy-tree face-remapping-alist)
+                 face-remapping-alist))))
 
-(defun tessera--month-refresh-headings ()
-  "Redraw headings without rebuilding entries or native folds."
+(defun tessera--month-refresh-headings (&optional windows)
+  "Redraw headings without rebuilding entries or native folds.
+Reuse precomputed WINDOWS when supplied."
   (save-restriction
     (widen)
     (setq tessera--month-overlays
@@ -3173,21 +3528,22 @@ Remember them on FOLD for exact restoration."
                (delete-overlay overlay)
                t))
            tessera--month-overlays)
-          tessera--month-windows (tessera--month-window-state)
+          tessera--month-windows
+          (or windows (tessera--month-window-state))
           tessera--month-heading-appearance
-          (tessera--month-heading-appearance))
+          (tessera--month-heading-appearance t))
     (dolist (state (or tessera--month-windows '(nil)))
       (tessera--month-install-headings tessera--month-groups
                                        (car state)))))
 
 (defun tessera--month-window-change (&optional _window)
   "Redraw headings after window or heading appearance changes."
-  (when (and tessera--month-groups
-             (or (not (equal tessera--month-windows
-                             (tessera--month-window-state)))
-                 (not (equal tessera--month-heading-appearance
-                             (tessera--month-heading-appearance)))))
-    (tessera--month-refresh-headings)))
+  (when tessera--month-groups
+    (let ((windows (tessera--month-window-state)))
+      (when (or (not (equal tessera--month-windows windows))
+                (not (equal tessera--month-heading-appearance
+                            (tessera--month-heading-appearance))))
+        (tessera--month-refresh-headings windows)))))
 
 (defun tessera--month-display-groups (groups &optional reuse-visible)
   "Display GROUPS and cache the entries outside folded months.
@@ -3199,7 +3555,8 @@ REUSE-VISIBLE retains visible positions when only counts changed."
     (dolist (group groups)
       (unless tessera--month-entry-index
         (dolist (entry (tessera--month-group-entries group))
-          (puthash (tessera--month-entry-start entry) entry index)))
+          (puthash (tessera--month-entry-row-start entry)
+                   entry index)))
       (if (gethash (tessera--month-group-key group)
                    tessera--month-folds)
           (tessera--month-install-fold group)
@@ -3211,9 +3568,14 @@ REUSE-VISIBLE retains visible positions when only counts changed."
       (setq tessera--month-visible-entries
             (vconcat (nreverse visible)))))
   (when groups
-    (unless (tessera--month-invisibility-present-p)
-      (add-to-invisibility-spec tessera--month-invisibility)
-      (setq tessera--month-invisibility-installed t))
+    (unless (and (listp buffer-invisibility-spec)
+                 (or (memq tessera--month-invisibility
+                           buffer-invisibility-spec)
+                     (assq tessera--month-invisibility
+                           buffer-invisibility-spec)))
+      (setq tessera--month-invisibility-installed
+            (if (eq buffer-invisibility-spec t) 'was-t t))
+      (add-to-invisibility-spec tessera--month-invisibility))
     (tessera--month-refresh-headings)
     (add-hook 'window-size-change-functions
               #'tessera--month-window-change nil t)
@@ -3240,10 +3602,14 @@ Preserve any narrowing while including records outside it."
     (when tessera--month-enabled
       (let* ((entries (tessera--month-scan-entries))
              (units (tessera--month-build-units entries))
-             (groups (and (tessera--month-absorb-undated units)
+             (dated (tessera--month-absorb-undated units))
+             (compatible (or (not dated)
+                             (tessera--month-compatible-order-p
+                              units)))
+             (groups (and dated compatible
                           (tessera--month-build-groups units))))
         (tessera--month-prune-folds groups)
-        (if (tessera--month-compatible-order-p units)
+        (if compatible
             (progn
               (setq tessera--month-order-warning nil)
               (tessera--month-normalize-folds groups)
@@ -3265,16 +3631,15 @@ Preserve any narrowing while including records outside it."
      (car string-position))))
 
 (defun tessera--month-entry-accessible-position (entry)
-  "Return the first accessible position in ENTRY, or nil."
-  (let ((start (max (point-min) (tessera--month-entry-start entry)))
-        (end (min (point-max) (tessera--month-entry-end entry))))
-    (when (< start end) start)))
+  "Return the first accessible visible position in ENTRY, or nil."
+  (tessera--month-visible-position
+   (max (point-min) (tessera--month-entry-row-start entry))
+   (min (point-max) (tessera--month-entry-end entry))))
 
-(defun tessera--month-accessible-entries (group)
-  "Return GROUP's entries accessible under the current restriction."
-  (cl-remove-if-not
-   #'tessera--month-entry-accessible-position
-   (tessera--month-group-entries group)))
+(defun tessera--month-group-accessible-p (group)
+  "Return non-nil when GROUP has an entry in the accessible region."
+  (cl-some #'tessera--month-entry-accessible-position
+           (tessera--month-group-entries group)))
 
 (defun tessera--month-expanded-count ()
   "Return the number of accessible, expanded month groups."
@@ -3282,23 +3647,27 @@ Preserve any narrowing while including records outside it."
    (lambda (group)
      (and (not (gethash (tessera--month-group-key group)
                         tessera--month-folds))
-          (tessera--month-accessible-entries group)))
+          (tessera--month-group-accessible-p group)))
    tessera--month-groups))
 
 (defun tessera--month-neighbor-entry (group)
   "Return a destination entry outside collapsing GROUP."
-  (let ((tail (memq group tessera--month-groups)))
+  (let ((cursor tessera--month-groups)
+        before after)
+    (while (and cursor (not (eq (car cursor) group)))
+      (push (pop cursor) before))
+    (setq after (cdr cursor))
     (cl-labels
-        ((entries (candidate)
+        ((pick (candidate from-end)
            (unless (gethash (tessera--month-group-key candidate)
                             tessera--month-folds)
-             (tessera--month-accessible-entries candidate))))
-      (or (cl-loop for candidate in (cdr tail)
-                   thereis (car (entries candidate)))
-          (cl-loop for candidate
-                   in (reverse (butlast tessera--month-groups
-                                        (length tail)))
-                   thereis (car (last (entries candidate))))))))
+             (cl-find-if #'tessera--month-entry-accessible-position
+                         (tessera--month-group-entries candidate)
+                         :from-end from-end))))
+      (or (cl-loop for candidate in after
+                   thereis (pick candidate nil))
+          (cl-loop for candidate in before
+                   thereis (pick candidate t))))))
 
 (defun tessera--month-goto-entry (entry)
   "Move to ENTRY through its backend when possible."
@@ -3309,10 +3678,10 @@ Preserve any narrowing while including records outside it."
          (positioner
           (tessera--entry-backend-month-goto definition)))
     (unless (and positioner (funcall positioner context))
-      (goto-char (max (point-min)
-                      (min (point-max)
-                           (tessera--month-entry-start entry))))
-      (when-let* ((preferred (tessera-entry-point)))
+      (goto-char (or (tessera--month-entry-accessible-position entry)
+                     (tessera--month-entry-row-start entry)))
+      (when-let* ((preferred (tessera-entry-point))
+                  ((not (invisible-p preferred))))
         (goto-char preferred)))))
 
 (defun tessera--month-toggle (key)
@@ -3322,25 +3691,20 @@ Preserve any narrowing while including records outside it."
                         :key #'tessera--month-group-key
                         :test #'equal)))
     (let* ((collapsed (gethash key tessera--month-folds))
+           (highlighted tessera--current-entry)
            (selected-start
             (and collapsed
-                 (if (tessera--current-entry-start)
-                     (tessera--current-entry-start)
-                   (line-beginning-position))))
+                 (or (tessera--current-entry-start) (pos-bol))))
            (contains-point
-            (and (<= (tessera--month-group-start group) (point))
-                 (< (point) (tessera--month-group-end group))))
+            (tessera--month-group-contains-p group (point)))
            (destination
             (and (not collapsed) contains-point
                  (tessera--month-neighbor-entry group))))
       (if (and (not collapsed)
                (or (and contains-point (not destination))
-                   (and (tessera--month-accessible-entries group)
+                   (and (tessera--month-group-accessible-p group)
                         (<= (tessera--month-expanded-count) 1))))
           (message "At least one month must remain expanded")
-        ;; Restore styled strings before a fold suppresses them.  A
-        ;; later highlight move cannot restore a suppressed property.
-        (tessera-entry-clear-current)
         (puthash key (not collapsed) tessera--month-folds)
         (tessera--month-redisplay)
         (cond
@@ -3349,9 +3713,15 @@ Preserve any narrowing while including records outside it."
          ((and selected-start
                (<= (point-min) selected-start (1- (point-max))))
           (goto-char selected-start)
-          (when-let* ((preferred (tessera-entry-point))
-                      ((not (invisible-p preferred))))
-            (goto-char preferred))))))))
+          (if-let* ((preferred (tessera-entry-point))
+                    ((not (invisible-p preferred))))
+              (goto-char preferred)
+            (when-let* ((visible (tessera--month-visible-position
+                                  selected-start
+                                  (min (point-max) (1+ (pos-eol))))))
+              (goto-char visible)))))
+        (when (and highlighted (not tessera--current-entry))
+          (tessera-entry-highlight-current))))))
 
 (defun tessera--month-click-release-p (window)
   "Return non-nil after a Mouse-1 click release in WINDOW.
@@ -3432,13 +3802,17 @@ target lies beyond the accessible buffer boundary."
     (buffer &optional related-buffers)
   "Return frames navigation may affect for BUFFER.
 RELATED-BUFFERS names native view or control buffers used by the
-same navigation command."
-  (let ((frames (list (selected-frame))))
+same navigation command.  Keep the selected frame last so restoring
+other frames cannot overwrite its selected window's point."
+  (let ((selected (selected-frame))
+        frames)
     (dolist (current (cons buffer related-buffers))
       (when (buffer-live-p current)
         (dolist (window (get-buffer-window-list current nil t))
-          (push (window-frame window) frames))))
-    (delete-dups frames)))
+          (let ((frame (window-frame window)))
+            (unless (eq frame selected)
+              (push frame frames))))))
+    (nconc (delete-dups frames) (list selected))))
 
 (defun tessera--navigation-save-restriction ()
   "Return markers for the current buffer restriction.
@@ -3459,94 +3833,114 @@ Return nil when the current buffer is not narrowed."
     (set-marker (car restriction) nil)
     (set-marker (cdr restriction) nil)))
 
+(cl-defstruct tessera--navigation-snapshot
+  "Saved state for rolling back a failed native navigation command."
+  current-buffer buffer point mark active deactivate ring restriction
+  related-states selected-frame configurations)
+
 (defun tessera--navigation-save
     (&optional buffer related-buffers)
   "Save navigation state for BUFFER or the current buffer.
-The snapshot records point and narrowing in BUFFER and
-RELATED-BUFFERS, and the complete window configuration of the
-selected frame and frames displaying those buffers.  It also records
-BUFFER's local mark state and mark ring.  Release the snapshot with
-`tessera--navigation-release'."
-  (let ((buffer (or buffer (current-buffer))))
-    (list
-     buffer
-     (with-current-buffer buffer (copy-marker (point)))
-     (with-current-buffer buffer (copy-marker (mark-marker)))
-     (with-current-buffer buffer mark-active)
-     (with-current-buffer buffer deactivate-mark)
-     (with-current-buffer buffer
-       (mapcar #'copy-marker mark-ring))
-     (with-current-buffer buffer
-       (tessera--navigation-save-restriction))
-     (delq
-      nil
-      (mapcar
-       (lambda (current)
-         (when (and (buffer-live-p current)
-                    (not (eq current buffer)))
-           (with-current-buffer current
-             (list current
-                   (copy-marker (point))
-                   (tessera--navigation-save-restriction)))))
-       (delete-dups (copy-sequence related-buffers))))
-     (selected-frame)
-     (mapcar
-      (lambda (frame)
-        (cons frame (current-window-configuration frame)))
-      (tessera--navigation-frames buffer related-buffers)))))
+The snapshot records the current buffer, point and narrowing in
+BUFFER and RELATED-BUFFERS, and the complete window configuration of
+the selected frame and frames displaying those buffers.  It also
+records BUFFER's local mark state and mark ring.  Release the
+snapshot with `tessera--navigation-release'."
+  (let* ((caller (current-buffer))
+         (buffer (or buffer caller))
+         (selected-frame (selected-frame))
+         (frames (tessera--navigation-frames buffer related-buffers))
+         (configurations
+          (with-temp-buffer
+            (mapcar
+             (lambda (frame)
+               (cons frame (current-window-configuration frame)))
+             frames))))
+    (with-current-buffer buffer
+      (make-tessera--navigation-snapshot
+       :current-buffer caller
+       :buffer buffer
+       :point (copy-marker (point))
+       :mark (copy-marker (mark-marker))
+       :active mark-active
+       :deactivate deactivate-mark
+       :ring (mapcar #'copy-marker mark-ring)
+       :restriction (tessera--navigation-save-restriction)
+       :related-states
+       (cl-loop for current
+                in (cl-remove-duplicates related-buffers :test #'eq)
+                when (and (buffer-live-p current)
+                          (not (eq current buffer)))
+                collect
+                (with-current-buffer current
+                  (list current
+                        (copy-marker (point))
+                        (tessera--navigation-save-restriction))))
+       :selected-frame selected-frame
+       :configurations configurations))))
 
 (defun tessera--navigation-restore (snapshot)
   "Restore point and window configurations from SNAPSHOT."
-  (pcase-let ((`(,buffer ,point ,mark ,active ,deactivate ,ring
-                         ,restriction ,related-states ,selected-frame
-                         ,configurations)
-               snapshot))
+  (let ((caller
+         (tessera--navigation-snapshot-current-buffer snapshot))
+        (buffer (tessera--navigation-snapshot-buffer snapshot))
+        (point (tessera--navigation-snapshot-point snapshot))
+        (mark (tessera--navigation-snapshot-mark snapshot))
+        (related (tessera--navigation-snapshot-related-states
+                  snapshot))
+        (selected-frame
+         (tessera--navigation-snapshot-selected-frame snapshot)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (tessera--navigation-restore-restriction restriction)
-        (when (marker-position point)
-          (goto-char point))
+        (tessera--navigation-restore-restriction
+         (tessera--navigation-snapshot-restriction snapshot))
         (set-marker (mark-marker) (marker-position mark) buffer)
-        (setq mark-active active
-              deactivate-mark deactivate)
+        (setq mark-active
+              (tessera--navigation-snapshot-active snapshot)
+              deactivate-mark
+              (tessera--navigation-snapshot-deactivate snapshot))
         (dolist (marker mark-ring)
           (when (markerp marker)
             (set-marker marker nil)))
-        (setq mark-ring (mapcar #'copy-marker ring))))
-    (pcase-dolist (`(,current ,_point ,current-restriction)
-                   related-states)
+        (setq mark-ring
+              (mapcar #'copy-marker
+                      (tessera--navigation-snapshot-ring snapshot)))))
+    (pcase-dolist (`(,current ,_point ,current-restriction) related)
       (when (buffer-live-p current)
         (with-current-buffer current
           (tessera--navigation-restore-restriction
            current-restriction))))
-    (pcase-dolist (`(,frame . ,configuration) configurations)
+    (when (frame-live-p selected-frame)
+      (select-frame selected-frame 'norecord))
+    (pcase-dolist (`(,frame . ,configuration)
+                   (tessera--navigation-snapshot-configurations
+                    snapshot))
       (when (frame-live-p frame)
         (set-window-configuration configuration t)))
-    (pcase-dolist (`(,current ,marker ,_restriction)
-                   related-states)
+    (when (buffer-live-p caller)
+      (set-buffer caller))
+    (when (and (buffer-live-p buffer) (marker-position point))
+      (with-current-buffer buffer
+        (goto-char point)))
+    (pcase-dolist (`(,current ,marker ,_restriction) related)
       (when (and (buffer-live-p current)
                  (marker-position marker))
         (with-current-buffer current
-          (goto-char marker))))
-    (when (frame-live-p selected-frame)
-      (select-frame selected-frame 'norecord))))
+          (goto-char marker))))))
 
 (defun tessera--navigation-release (snapshot)
   "Release all markers held by navigation SNAPSHOT."
-  (pcase-let ((`(,_buffer ,point ,mark ,_active ,_deactivate ,ring
-                          ,restriction ,related-states
-                          ,_selected-frame ,_configurations)
-               snapshot))
-    (set-marker point nil)
-    (set-marker mark nil)
-    (dolist (marker ring)
-      (set-marker marker nil))
-    (tessera--navigation-release-restriction restriction)
-    (pcase-dolist (`(,_current ,marker ,current-restriction)
-                   related-states)
-      (set-marker marker nil)
-      (tessera--navigation-release-restriction
-       current-restriction))))
+  (set-marker (tessera--navigation-snapshot-point snapshot) nil)
+  (set-marker (tessera--navigation-snapshot-mark snapshot) nil)
+  (dolist (marker (tessera--navigation-snapshot-ring snapshot))
+    (set-marker marker nil))
+  (tessera--navigation-release-restriction
+   (tessera--navigation-snapshot-restriction snapshot))
+  (pcase-dolist (`(,_current ,marker ,current-restriction)
+                 (tessera--navigation-snapshot-related-states
+                  snapshot))
+    (set-marker marker nil)
+    (tessera--navigation-release-restriction current-restriction)))
 
 (defun tessera--navigation-call
     (buffer function arguments target-p
@@ -3585,111 +3979,152 @@ narrowing, and displayed frames need restoration."
   "Return the preferred navigation position in STRING or this line.
 Return nil when no displayed segment specifies `:point t'."
   (text-property-any
-   (if string 0 (line-beginning-position))
-   (if string (length string) (line-end-position))
+   (if string 0 (pos-bol))
+   (if string (length string) (pos-eol))
    'tessera-entry-point t string))
 
-(defun tessera-entry-save-point ()
-  "Save point within its logical entry for a subsequent redraw.
-Pass the returned snapshot to `tessera-entry-restore-point' to
-restore point and release its marker, even if redrawing fails."
-  (list (copy-marker (line-beginning-position))
-        (- (point) (line-beginning-position))
-        (get-text-property (point) 'tessera-entry-point)))
+(cl-defstruct tessera--saved-position
+  "Saved entry-relative position and identity across redraws."
+  origin offset anchor identity end)
 
-(defun tessera-entry-restore-point (snapshot)
-  "Restore point from SNAPSHOT after redrawing its logical entry.
-A preferred navigation position follows its segment; other
-positions retain their character offset.  Release the saved marker."
-  (pcase-let ((`(,origin ,offset ,anchored) snapshot))
-    (unwind-protect
-        (when (marker-buffer origin)
-          (with-current-buffer (marker-buffer origin)
-            (goto-char origin)
-            (goto-char
-             (or (and anchored (tessera-entry-point))
-                 (min (+ (point) offset) (line-end-position))))))
-      (set-marker origin nil))))
+(cl-defstruct tessera--positions-snapshot
+  "Saved point, mark, window points, and narrowing across redraws."
+  identity point window mark active deactivate windows bounds)
 
-(defun tessera--entry-save-positions (&optional property)
+(defun tessera-entry-save-positions (&optional identity)
   "Save point, mark, window points and narrowing before a redraw.
-PROPERTY, when non-nil, identifies entries across full-buffer
-replacement.  Otherwise each entry's line start must survive.
-Call `tessera--entry-restore-positions' even if redrawing fails."
+IDENTITY, when non-nil, identifies entries across full-buffer
+replacement.  It may be a text-property symbol read at each line
+start, or a function called with a line-start position before
+`point-max' and returning an entry identity (compared with `equal'),
+or nil.  Otherwise each entry's line start must survive.
+Call `tessera-entry-restore-positions' even if redrawing fails."
   (let ((bounds (when (buffer-narrowed-p)
-                  (list (point-min) (point-max)))))
+                  (list (point-min) (point-max))))
+        (reader (and (functionp identity) identity)))
     (save-restriction
       (widen)
       (cl-labels
-          ((save-position ()
-             (append (tessera-entry-save-point)
-                     (list (and property
-                                (get-text-property
-                                 (line-beginning-position) property))
-                           (eobp)))))
-        (list
-         property (save-position)
-         (when (mark t)
-           (save-excursion (goto-char (mark t)) (save-position)))
-         mark-active deactivate-mark
+          ((save-position (&optional follow-anchor)
+             (let* ((bol (pos-bol))
+                    (at-end (= bol (point-max))))
+               (make-tessera--saved-position
+                :origin (copy-marker bol)
+                :offset (- (point) bol)
+                :anchor (and follow-anchor
+                             (get-text-property
+                              (point) 'tessera-entry-point))
+                :identity
+                (cond
+                 (at-end nil)
+                 (reader (save-excursion (funcall reader bol)))
+                 (identity (get-text-property bol identity)))
+                :end (and at-end (not (bobp)))))))
+        (make-tessera--positions-snapshot
+         :identity identity
+         :point (save-position t)
+         :window (and (eq (window-buffer (selected-window))
+                          (current-buffer))
+                      (selected-window))
+         :mark (when-let* ((mark-pos (mark t)))
+                 (save-excursion
+                   (goto-char mark-pos)
+                   (save-position t)))
+         :active mark-active
+         :deactivate deactivate-mark
+         :windows
          (mapcar
           (lambda (window)
             (cons window
                   (save-excursion
                     (goto-char (window-point window))
-                    (save-position))))
+                    (save-position t))))
           (delq (selected-window)
                 (get-buffer-window-list nil nil t)))
+         :bounds
          (mapcar
           (lambda (position)
             (save-excursion
               (goto-char position)
-              (let ((state (save-position)))
-                ;; Restriction boundaries retain exact offsets.
-                (setf (nth 2 state) nil)
-                state)))
+              ;; Restriction boundaries retain exact offsets.
+              (save-position nil)))
           bounds))))))
 
-(defun tessera--entry-restore-positions (snapshot &optional missing)
+(defun tessera-entry-restore-positions (snapshot &optional locate)
   "Restore positions and narrowing from SNAPSHOT; release markers.
-MISSING, when non-nil, receives an entry identity absent after the
-redraw and returns its fallback line start, or nil."
-  (pcase-let ((`(,property ,point ,mark ,active ,deactivate
-                           ,windows ,bounds)
-               snapshot))
+When SNAPSHOT saved identities via a function, LOCATE receives a
+saved identity whose line start no longer matches and returns its
+line start, or nil.  When SNAPSHOT used a text property, LOCATE
+receives an identity absent after the redraw and returns a fallback
+line start, or nil."
+  (let* ((identity (tessera--positions-snapshot-identity snapshot))
+         (reader (and (functionp identity) identity))
+         (point (tessera--positions-snapshot-point snapshot))
+         (window (tessera--positions-snapshot-window snapshot))
+         (mark (tessera--positions-snapshot-mark snapshot))
+         (windows (tessera--positions-snapshot-windows snapshot))
+         (bounds (tessera--positions-snapshot-bounds snapshot))
+         (selected (selected-window))
+         selected-state)
     (widen)
     (cl-labels
-        ((restore (state)
-           (pcase-let ((`(,origin ,offset ,anchor ,identity ,end)
-                        state))
+        ((matches-p (origin saved)
+           (let ((position (marker-position origin)))
+             (and position
+                  (< position (point-max))
+                  (if reader
+                      (equal (save-excursion
+                               (funcall reader position))
+                             saved)
+                    (eq (get-text-property position identity)
+                        saved)))))
+         (find-entry (saved)
+           (if reader
+               (and locate (funcall locate saved))
+             (or (text-property-any
+                  (point-min) (point-max) identity saved)
+                 (and locate (funcall locate saved)))))
+         (restore (state)
+           (let ((origin (tessera--saved-position-origin state))
+                 (saved (tessera--saved-position-identity state)))
              (cond
-              (end (set-marker origin (point-max)))
-              ((and identity
-                    (not (eq (get-text-property origin property)
-                             identity)))
-               (when-let* ((position
-                            (or (text-property-any
-                                 (point-min) (point-max)
-                                 property identity)
-                                (and missing
-                                     (funcall missing identity)))))
+              ((tessera--saved-position-end state)
+               (set-marker origin (point-max)))
+              ((and saved (not (matches-p origin saved)))
+               (when-let* ((position (find-entry saved)))
                  (set-marker origin position))))
-             (tessera-entry-restore-point
-              (list origin offset anchor)))))
+             (when (marker-position origin)
+               (goto-char origin)
+               (goto-char
+                (or (and (tessera--saved-position-anchor state)
+                         (tessera-entry-point))
+                    (min (+ (point)
+                            (tessera--saved-position-offset state))
+                         (pos-eol))))))))
       (unwind-protect
           (progn
             (set-marker
              (mark-marker)
              (when mark
                (save-excursion (restore mark) (point))))
-            (dolist (state windows)
-              (when (and (window-live-p (car state))
-                         (eq (window-buffer (car state))
-                             (current-buffer)))
-                (save-excursion
-                  (restore (cdr state))
-                  (set-window-point (car state) (point)))))
-            (restore point))
+            (pcase-dolist (`(,other . ,state) windows)
+              (when (and (window-live-p other)
+                         (eq (window-buffer other) (current-buffer)))
+                (if (eq other selected)
+                    (setq selected-state state)
+                  (save-excursion
+                    (restore state)
+                    (set-window-point other (point))))))
+            (restore (or selected-state point))
+            (when (and window
+                       (not (eq window selected))
+                       (window-live-p window)
+                       (eq (window-buffer window) (current-buffer)))
+              (if selected-state
+                  (save-excursion
+                    (restore point)
+                    (set-window-point window (point)))
+                (set-window-point window (point)))))
         (unwind-protect
             (when bounds
               (let ((limits
@@ -3698,10 +4133,15 @@ redraw and returns its fallback line start, or nil."
                         (save-excursion (restore state) (point)))
                       bounds)))
                 (narrow-to-region (car limits) (cadr limits))))
-          (setq mark-active active deactivate-mark deactivate)
+          (setq mark-active
+                (tessera--positions-snapshot-active snapshot)
+                deactivate-mark
+                (tessera--positions-snapshot-deactivate snapshot))
           (dolist (state (append (list point mark) bounds
                                  (mapcar #'cdr windows)))
-            (when state (set-marker (car state) nil))))))))
+            (when state
+              (set-marker
+               (tessera--saved-position-origin state) nil))))))))
 
 ;;;; Current entry highlighting
 
@@ -3718,8 +4158,7 @@ redraw and returns its fallback line start, or nil."
       (save-restriction
         (widen)
         (with-silent-modifications
-          (let ((inhibit-read-only t)
-                (position (marker-position start))
+          (let ((position (marker-position start))
                 (limit (marker-position end)))
             (while (< position limit)
               (let ((next (next-single-property-change
@@ -3728,12 +4167,14 @@ redraw and returns its fallback line start, or nil."
                             position 'tessera--current-face)))
                 (when saved
                   (if (car saved)
-                      (put-text-property
-                       position next 'face (car saved))
+                      (progn
+                        (put-text-property
+                         position next 'face (car saved))
+                        (remove-text-properties
+                         position next '(tessera--current-face nil)))
                     (remove-text-properties
-                     position next '(face nil)))
-                  (remove-text-properties
-                   position next '(tessera--current-face nil)))
+                     position next
+                     '(face nil tessera--current-face nil))))
                 (setq position next))))))
       (dolist (decoration decorations)
         (pcase-let ((`(,overlay ,property ,original ,styled)
@@ -3753,9 +4194,9 @@ Return the original and styled overlay strings for restoration."
       (when (overlay-get overlay 'tessera-entry-overlay)
         (dolist (property '(before-string after-string))
           (when-let* ((original (overlay-get overlay property)))
-            (let ((styled (copy-sequence original))
-                  (position 0)
-                  (limit (length original)))
+            (let ((position 0)
+                  (limit (length original))
+                  styled)
               (while (< position limit)
                 (let ((next
                        (min (next-single-property-change
@@ -3770,13 +4211,16 @@ Return the original and styled overlay strings for restoration."
                              (not (get-text-property
                                    position 'tessera--thread-heading
                                    original)))
+                    (unless styled
+                      (setq styled (copy-sequence original)))
                     (add-face-text-property
                      position next 'tessera-entry-current-face
                      nil styled))
                   (setq position next)))
-              (overlay-put overlay property styled)
-              (push (list overlay property original styled)
-                    decorations))))))
+              (when styled
+                (overlay-put overlay property styled)
+                (push (list overlay property original styled)
+                      decorations)))))))
     decorations))
 
 (defun tessera-entry-highlight-current ()
@@ -3787,8 +4231,8 @@ entry before moving the highlight.  This function is suitable for
 `post-command-hook'.  Preserve narrowing while styling complete rows."
   (save-restriction
     (widen)
-    (let* ((start (line-beginning-position))
-           (end (min (point-max) (1+ (line-end-position))))
+    (let* ((start (pos-bol))
+           (end (min (point-max) (1+ (pos-eol))))
            (layout (get-text-property start 'tessera--entry-layout)))
       (unless (and tessera--current-entry
                    (= start (nth 0 tessera--current-entry))
@@ -3797,12 +4241,13 @@ entry before moving the highlight.  This function is suitable for
         (tessera-entry-clear-current)
         (when layout
           (with-silent-modifications
-            (let ((inhibit-read-only t)
-                  (position start))
+            (let ((position start))
               (while (< position end)
                 (let ((next
                        (min (next-single-property-change
                              position 'face nil end)
+                            (next-single-property-change
+                             position 'display nil end)
                             (next-single-property-change
                              position 'tessera--thread-heading
                              nil end))))
@@ -3812,20 +4257,12 @@ entry before moving the highlight.  This function is suitable for
                      position next 'tessera--current-face
                      (list (get-text-property position 'face)))
                     (add-face-text-property
-                     position next 'tessera-entry-current-face))
-                  (setq position next)))
-              (let ((position start))
-                (while (< position end)
-                  (let ((next (next-single-property-change
-                               position 'display nil end)))
-                    (when (and (equal (get-text-property
-                                       position 'display) "\n")
-                               (not (get-text-property
-                                     position
-                                     'tessera--thread-heading)))
+                     position next 'tessera-entry-current-face)
+                    (when (equal (get-text-property position 'display)
+                                 "\n")
                       (add-face-text-property
-                       position next '(:extend t)))
-                    (setq position next))))
+                       position next '(:extend t))))
+                  (setq position next)))
               (when (eq (char-before end) ?\n)
                 (add-face-text-property (1- end) end '(:extend t)))))
           (setq tessera--current-entry
@@ -3839,14 +4276,24 @@ entry before moving the highlight.  This function is suitable for
   "Shared header lines for native views."
   :group 'tessera)
 
+(defvar tessera--header-line-buffers)
+
 (defun tessera--set-header-line-option (symbol value)
-  "Set SYMBOL to VALUE and refresh active header lines."
+  "Set SYMBOL to VALUE and refresh active header lines.
+Continue after errors or quits, then signal the first condition."
   (set-default symbol value)
-  (when (boundp 'tessera--header-line-buffers)
-    (dolist (buffer tessera--header-line-buffers)
+  (tessera--header-line-prune)
+  (let (condition-data)
+    (dolist (buffer (copy-sequence tessera--header-line-buffers))
       (when (buffer-live-p buffer)
-        (with-current-buffer buffer
-          (tessera-header-line-refresh))))))
+        (condition-case condition
+            (with-current-buffer buffer
+              (tessera-header-line-refresh))
+          ((error quit)
+           (unless condition-data
+             (setq condition-data condition))))))
+    (when condition-data
+      (signal (car condition-data) (cdr condition-data)))))
 
 (defcustom tessera-header-line-enabled t
   "Whether active Tessera views replace the native header line.
@@ -3856,16 +4303,25 @@ This option can be buffer-local.  Disabling it retains entry layouts."
   :set #'tessera--set-header-line-option
   :group 'tessera-header-line)
 
+(defun tessera--set-header-line-display-option (symbol value)
+  "Set header display option SYMBOL to VALUE and redisplay headers."
+  (set-default symbol value)
+  (tessera--header-line-notify))
+
 (defcustom tessera-header-line-left-padding 0
   "Columns inside the header line's left safe gap."
   :type 'natnum
   :safe #'natnump
+  :initialize #'custom-initialize-default
+  :set #'tessera--set-header-line-display-option
   :group 'tessera-header-line)
 
 (defcustom tessera-header-line-right-padding 0
   "Columns inside the header line's right safe gap."
   :type 'natnum
   :safe #'natnump
+  :initialize #'custom-initialize-default
+  :set #'tessera--set-header-line-display-option
   :group 'tessera-header-line)
 
 (defcustom tessera-header-line-update-time 'auto
@@ -3875,6 +4331,8 @@ The value `last' always shows the last update.  The value `next'
 shows the next update, or an unknown value when none is available.
 This option changes presentation; it never schedules an update."
   :type '(choice (const auto) (const last) (const next))
+  :initialize #'custom-initialize-default
+  :set #'tessera--set-header-line-display-option
   :group 'tessera-header-line)
 
 (defface tessera-header-line-action-face
@@ -3961,11 +4419,15 @@ This option changes presentation; it never schedules an update."
      :face tessera-glyph-informational-face))
   "Default header statistics glyphs.")
 
-(defun tessera--set-header-line-glyphs (symbol value)
-  "Validate header glyph VALUE, set SYMBOL, and refresh headers."
+(defun tessera--header-line-validate-glyphs (value)
+  "Validate header glyph overrides VALUE against defaults."
   (tessera--validate-glyph-overrides
-   tessera--header-line-glyph-defaults value 20)
-  (tessera--set-header-line-option symbol value))
+   tessera--header-line-glyph-defaults value 20))
+
+(defun tessera--set-header-line-glyphs (symbol value)
+  "Validate header glyph VALUE, set SYMBOL, and redisplay headers."
+  (tessera--header-line-validate-glyphs value)
+  (tessera--set-header-line-display-option symbol value))
 
 (defcustom tessera-header-line-glyphs nil
   "Overrides for header glyphs: `status-unread', `total', `feeds'.
@@ -4000,13 +4462,10 @@ or its state.  NOW is the current Emacs time value."
 (defvar-local tessera--header-line-string nil)
 (put 'tessera--header-line-string 'risky-local-variable t)
 
-(defvar tessera--header-line-action-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map [header-line down-mouse-1] #'ignore)
-    (define-key map [header-line mouse-1]
-                #'tessera--header-line-click)
-    map)
-  "Keymap for native header actions.")
+(defvar-keymap tessera--header-line-action-map
+  :doc "Keymap for native header actions."
+  "<header-line> <down-mouse-1>" #'ignore
+  "<header-line> <mouse-1>" #'tessera--header-line-click)
 
 ;;;; Header line fields and providers
 
@@ -4026,12 +4485,9 @@ or its state.  NOW is the current Emacs time value."
   (let ((source (alist-get face tessera--header-line-face-colors)))
     (if source
         (list face
-              (list :foreground
-                    (face-attribute
-                     source :foreground
-                     (window-frame
-                      (tessera-header-line-context-window context))
-                     'default)))
+              (tessera--face-foreground-spec
+               source (window-frame
+                       (tessera-header-line-context-window context))))
       (list face))))
 
 (defun tessera-header-line-field
@@ -4073,7 +4529,7 @@ precedes the default value face.  Existing VALUE properties survive."
 
 (defun tessera-header-line-button (text command)
   "Return a copy of TEXT invoking COMMAND on Mouse-1."
-  (propertize (copy-sequence text)
+  (propertize text
               'keymap tessera--header-line-action-map
               'pointer 'hand
               'tessera-header-line-command command))
@@ -4089,7 +4545,8 @@ update; FAILED indicates an observed failure.  HELP explains scope."
                           (eq tessera-header-line-update-time
                               'auto))))
          (time (if future next last))
-         (label (if future "Next Update" "Update"))
+         (label
+          (if (and future (not failed)) "Next Update" "Update"))
          (value
           (cond (running "Updating…")
                 (failed "Failed")
@@ -4113,7 +4570,7 @@ update; FAILED indicates an observed failure.  HELP explains scope."
     (tessera-header-line-button
      (tessera-header-line-field
       context 'action (unless running label) value help
-      (when failed 'error))
+      (when (and failed (not running)) 'error))
      command)))
 
 (defun tessera-header-line-glyph (context id)
@@ -4121,12 +4578,17 @@ update; FAILED indicates an observed failure.  HELP explains scope."
   (let* ((state (tessera-header-line-context-state context))
          (defaults (plist-get state :glyph-defaults))
          (overrides (plist-get state :glyph-overrides))
+         (merged
+          (tessera--glyph-merge-plist
+           id
+           (cdr (assq id tessera-header-line-glyphs))
+           (and overrides
+                (cdr (assq id (symbol-value overrides))))))
          (glyph
           (tessera-glyph-resolve
            id (append (and defaults (symbol-value defaults))
                       tessera--header-line-glyph-defaults)
-           (append (and overrides (symbol-value overrides))
-                   tessera-header-line-glyphs)
+           (when merged (list (cons id merged)))
            (plist-get
             (cdr (assq id tessera--header-line-glyph-defaults))
             :ascii)))
@@ -4140,11 +4602,7 @@ update; FAILED indicates an observed failure.  HELP explains scope."
           (add-face-text-property 0 (length text) face t text)
           (put-text-property
            0 (length text) 'mouse-face
-           (list (if (symbolp face)
-                     (list :foreground
-                           (face-attribute
-                            face :foreground frame 'default))
-                   face)
+           (list (tessera--face-foreground-spec face frame)
                  'tessera-header-line-hover-face)
            text))
         text))))
@@ -4227,8 +4685,8 @@ CONTEXT's STATE supplies these keys and a descriptive :scope."
         (while (< position (length text))
           (let ((next (length text)))
             (dolist (property '(face help-echo mouse-face keymap))
-              (setq next (min next (next-single-property-change
-                                    position property text next))))
+              (setq next (next-single-property-change
+                          position property text next)))
             (unless (get-text-property position 'help-echo text)
               (put-text-property position next 'help-echo help text))
             (unless (get-text-property position 'mouse-face text)
@@ -4248,7 +4706,9 @@ CONTEXT's STATE supplies these keys and a descriptive :scope."
       (tessera--string-pixel-width text))))
 
 (defun tessera--header-line-fit (text width &optional measure)
-  "Fit TEXT into pixel WIDTH, preserving properties on the ellipsis."
+  "Fit TEXT into pixel WIDTH, preserving properties on the ellipsis.
+MEASURE computes pixel widths, defaulting to
+`tessera--header-line-width'."
   (when (and text (> width 0))
     (let ((fitted
            (tessera--truncate-string-pixels
@@ -4261,13 +4721,10 @@ CONTEXT's STATE supplies these keys and a descriptive :scope."
   (let (widths)
     (cl-labels
         ((measure (text)
-           (if-let* ((entry
-                      (cl-assoc text widths
-                                :test #'equal-including-properties)))
-               (cdr entry)
-             (let ((width (tessera--header-line-width text)))
-               (push (cons text width) widths)
-               width))))
+           (with-memoization
+               (alist-get text widths nil nil
+                          #'equal-including-properties)
+             (tessera--header-line-width text))))
       (let* ((context (make-tessera-header-line-context
                        :view tessera--header-line-view
                        :buffer (current-buffer)
@@ -4323,7 +4780,8 @@ CONTEXT's STATE supplies these keys and a descriptive :scope."
               (rhs (string-join (delq nil (list extra-text stats))
                                 field-gap)))
           (concat
-           (propertize " " 'display `(space :width (,left)))
+           (when (> left 0)
+             (propertize " " 'display `(space :width (,left))))
            lhs
            (propertize
             " " 'display
@@ -4331,7 +4789,8 @@ CONTEXT's STATE supplies these keys and a descriptive :scope."
                     (- right
                        (,(+ right (measure rhs))))))
            rhs
-           (propertize " " 'display `(space :width (,right)))))))))
+           (when (> right 0)
+             (propertize " " 'display `(space :width (,right))))))))))
 
 (defun tessera--header-line-display ()
   "Return a literal header variable for the window being redisplayed."
@@ -4378,21 +4837,38 @@ Use after changing a custom provider's data or header options."
   (when tessera--header-line-view
     (setq tessera--header-line-dirty t)))
 
+(defun tessera--header-line-prune ()
+  "Drop dead buffers and cancel the header timer when none remain."
+  (setq tessera--header-line-buffers
+        (cl-delete-if-not #'buffer-live-p
+                          tessera--header-line-buffers))
+  (unless tessera--header-line-buffers
+    (when (timerp tessera--header-line-timer)
+      (cancel-timer tessera--header-line-timer))
+    (setq tessera--header-line-timer nil)))
+
+(defun tessera--header-line-notify (&optional view visible-only)
+  "Request mode-line updates for registered header buffers.
+Restrict updates to VIEW when non-nil and visible buffers when
+VISIBLE-ONLY is non-nil."
+  (tessera--header-line-prune)
+  (dolist (buffer tessera--header-line-buffers)
+    (when (or (not visible-only) (get-buffer-window buffer t))
+      (with-current-buffer buffer
+        (when (and tessera-header-line-enabled
+                   (or (null view)
+                       (eq tessera--header-line-view view)))
+          (force-mode-line-update))))))
+
 (defun tessera--header-line-tick ()
   "Refresh relative times in visible registered buffers."
-  (dolist (buffer tessera--header-line-buffers)
-    (when (and (buffer-live-p buffer) (get-buffer-window buffer t))
-      (with-current-buffer buffer
-        (when tessera-header-line-enabled
-          (force-mode-line-update))))))
+  (tessera--header-line-notify nil t))
 
 (defun tessera--header-line-enable (view reader providers)
   "Attach VIEW's header using READER and PROVIDERS.
 READER returns cached data.  PROVIDERS maps the four ordered region
 names to option symbols holding functions or nil."
   (unless tessera--header-line-view
-    (setq tessera--header-line-native
-          (tessera--save-settings '(header-line-format)))
     (push (current-buffer) tessera--header-line-buffers)
     (add-hook 'after-change-functions
               #'tessera--header-line-changed nil t)
@@ -4429,10 +4905,7 @@ names to option symbols holding functions or nil."
           tessera--header-line-state nil
           tessera--header-line-native nil
           tessera--header-line-dirty nil)
-    (unless tessera--header-line-buffers
-      (when (timerp tessera--header-line-timer)
-        (cancel-timer tessera--header-line-timer))
-      (setq tessera--header-line-timer nil))
+    (tessera--header-line-prune)
     (force-mode-line-update)))
 
 (provide 'tessera)

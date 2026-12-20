@@ -28,10 +28,10 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'subr-x)
 (require 'tessera-elfeed)
 
-(declare-function elfeed-add-properties "elfeed-lib")
 (declare-function elfeed-entry-date "elfeed-db")
 (declare-function elfeed-entry-enclosures "elfeed-db")
 (declare-function elfeed-entry-feed "elfeed-db")
@@ -39,12 +39,12 @@
 (declare-function elfeed-entry-tags "elfeed-db")
 (declare-function elfeed-meta--title "elfeed-db")
 (declare-function elfeed-search--faces "elfeed-search")
+(declare-function elfeed-search-extend "elfeed-search")
 (declare-function elfeed-search-format-date "elfeed-search")
-(declare-function elfeed-search-update "elfeed-search")
+(declare-function elfeed-search-selected "elfeed-search")
 (declare-function elfeed-search--update-immediately "elfeed-search")
 
 (defvar elfeed-search-print-entry-function)
-(defvar elfeed-search-update-hook)
 (defvar elfeed-search-separator-date-format)
 (defvar elfeed--position-restore-wpoint)
 
@@ -164,6 +164,8 @@ single-line text with optional face, help and keymap properties."
 The function receives a `tessera-header-line-context'.  It must
 return an absolute Emacs time value or nil, without scheduling work."
   :type '(choice (const nil) function)
+  :initialize #'custom-initialize-default
+  :set #'tessera--set-header-line-option
   :group 'tessera-elfeed-search)
 
 ;;;; Faces
@@ -235,33 +237,31 @@ return an absolute Emacs time value or nil, without scheduling work."
 (defvar-local tessera-elfeed-search--months-dirty nil
   "Pending month work: nil, `display', or t for a full rebuild.")
 
-(defvar-local tessera-elfeed-search--face-remapping nil
-  "Font remapping used for the last complete entry rendering.")
+(defvar-local tessera-elfeed-search--appearance nil
+  "Appearance snapshot used for the last complete entry rendering.")
 
 (defvar-local tessera-elfeed-search--saved-settings nil
   "Original values and locality of settings replaced by Tessera.")
 
-(defvar-local tessera-elfeed-search--emulation-map-alist nil
-  "Buffer-local emulation map alist for Elfeed navigation.")
+(defvar tessera-elfeed-search--navigation-users nil
+  "Active Elfeed search buffers using navigation integration.")
 
-(defvar tessera-elfeed-search--navigation-users 0
-  "Number of active Elfeed search buffers using navigation.")
+(defvar tessera-elfeed-search--preserving-positions nil
+  "List of buffers currently preserving positions across an update.")
 
-(defvar tessera-elfeed-search--navigation-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "n") #'tessera-elfeed-search--next)
-    (define-key map (kbd "p") #'tessera-elfeed-search--previous)
-    map)
-  "Internal keymap that adapts Elfeed navigation.")
+(defvar-keymap tessera-elfeed-search--navigation-map
+  :doc "Internal keymap that adapts Elfeed navigation."
+  "n" #'tessera-elfeed-search--next
+  "p" #'tessera-elfeed-search--previous)
+
+(defvar-keymap tessera-elfeed-search--footer-anchor-map
+  :doc "Keymap for the zero-width anchor before a truncated footer."
+  "RET" #'elfeed-search-extend)
 
 (defvar-local tessera-elfeed-search--month-separator-hidden nil
   "Non-nil when month grouping hid the native date separator.")
 
 ;;;; Entry metadata
-
-(defun tessera-elfeed-search--entry (context)
-  "Return the Elfeed entry stored in CONTEXT."
-  (tessera-entry-context-object context))
 
 (defun tessera-elfeed-search--context (entry buffer window)
   "Build a Tessera context for Elfeed ENTRY in BUFFER and WINDOW."
@@ -275,9 +275,8 @@ return an absolute Emacs time value or nil, without scheduling work."
 
 (defun tessera-elfeed-search--month-enabled-p ()
   "Return the effective Elfeed month grouping setting."
-  (if (eq tessera-elfeed-search-month-grouping 'inherit)
-      tessera-month-grouping
-    tessera-elfeed-search-month-grouping))
+  (tessera--month-resolve-enabled
+   tessera-elfeed-search-month-grouping))
 
 (defun tessera-elfeed-search--native-separator-p ()
   "Return non-nil when the date separator has its native default."
@@ -286,12 +285,6 @@ return an absolute Emacs time value or nil, without scheduling work."
                     'standard-value)))
     (equal elfeed-search-separator-date-format
            (eval (car standard) t))))
-
-(defun tessera-elfeed-search--saved-separator ()
-  "Return the date separator saved when Tessera was enabled."
-  (nth 2
-       (assq 'elfeed-search-separator-date-format
-             tessera-elfeed-search--saved-settings)))
 
 (defun tessera-elfeed-search--update-date-separator ()
   "Hide or restore the native default date separator."
@@ -303,15 +296,16 @@ return an absolute Emacs time value or nil, without scheduling work."
     (setq tessera-elfeed-search--month-separator-hidden t))
    ((and (not (tessera-elfeed-search--month-enabled-p))
          tessera-elfeed-search--month-separator-hidden)
-    (setq-local elfeed-search-separator-date-format
-                (tessera-elfeed-search--saved-separator))
+    (when-let* ((saved (assq 'elfeed-search-separator-date-format
+                             tessera-elfeed-search--saved-settings)))
+      (tessera--restore-settings (list saved)))
     (setq tessera-elfeed-search--month-separator-hidden nil))))
 
 (defun tessera-elfeed-search--month-date (context)
   "Return CONTEXT's native entry date as an Emacs time."
   (let ((date
          (elfeed-entry-date
-          (tessera-elfeed-search--entry context))))
+          (tessera-entry-context-object context))))
     (when (numberp date) (seconds-to-time date))))
 
 (defun tessera-elfeed-search--month-unread-p (context)
@@ -329,33 +323,13 @@ return an absolute Emacs time value or nil, without scheduling work."
   "Return the segment that carries an Elfeed date warning."
   'title)
 
-(defun tessera-elfeed-search--month-goto (context)
-  "Move point to the rendered Elfeed entry in CONTEXT."
-  (let ((object (tessera-entry-context-object context))
-        found)
-    (save-restriction
-      (widen)
-      (goto-char (point-min))
-      (while (and (not found) (< (point) (point-max)))
-        (let ((candidate
-               (get-text-property
-                (point) 'tessera-entry-context)))
-          (if (and candidate
-                   (eq object
-                       (tessera-entry-context-object candidate)))
-              (setq found t)
-            (forward-line 1)))))
-    (when-let* ((preferred (and found (tessera-entry-point))))
-      (goto-char preferred))
-    found))
-
 ;;;; Fields and glyphs
 
 (defun tessera-elfeed-search--select-status (context)
   "Return the status glyph variant for CONTEXT."
   (if (memq 'unread
             (elfeed-entry-tags
-             (tessera-elfeed-search--entry context)))
+             (tessera-entry-context-object context)))
       'unread
     'read))
 
@@ -393,52 +367,53 @@ return an absolute Emacs time value or nil, without scheduling work."
 
 (defun tessera-elfeed-search--title (context)
   "Return the interactive title segment for CONTEXT."
-  (let* ((entry (tessera-elfeed-search--entry context))
+  (let* ((entry (tessera-entry-context-object context))
          (title (elfeed-meta--title entry)))
     (propertize
      (or (and title (not (string-empty-p title)) title)
-         (elfeed-entry-link entry))
+         (elfeed-entry-link entry)
+         "")
      'face (tessera-elfeed-search--title-faces
             (elfeed-entry-tags entry))
-     'mouse-face 'highlight
      'follow-link [elfeed-entry])))
 
 (defun tessera-elfeed-search--feed (context)
   "Return the interactive feed segment for CONTEXT."
-  (when-let* ((entry (tessera-elfeed-search--entry context))
+  (when-let* ((entry (tessera-entry-context-object context))
               (feed (elfeed-entry-feed entry))
-              (title (elfeed-meta--title feed)))
+              (title (elfeed-meta--title feed))
+              ((not (string-empty-p title))))
     (propertize title
                 'face
                 (if (eq (tessera-elfeed-search--select-status context)
                         'unread)
                     'tessera-elfeed-search-unread-feed-face
                   'tessera-elfeed-search-feed-face)
-                'mouse-face 'highlight
                 'follow-link [elfeed-feed])))
 
 (defun tessera-elfeed-search--url (context)
   "Return the entry URL segment for CONTEXT."
   (when-let* ((url
                (elfeed-entry-link
-                (tessera-elfeed-search--entry context))))
+                (tessera-entry-context-object context)))
+              ((not (string-empty-p url))))
     (propertize url
                 'face
                 (if (eq (tessera-elfeed-search--select-status context)
                         'unread)
                     'tessera-elfeed-search-unread-url-face
                   'tessera-elfeed-search-url-face)
-                'mouse-face 'highlight
                 'follow-link [elfeed-entry])))
 
 (defun tessera-elfeed-search--enclosure-help (enclosures)
   "Return help text describing ENCLOSURES."
   (let ((types
          (delete-dups
-          (delq nil
-                (mapcar (lambda (enclosure)
-                          (nth 1 enclosure))
-                        enclosures)))))
+          (cl-loop for enclosure in enclosures
+                   for type = (nth 1 enclosure)
+                   when (and (stringp type)
+                             (not (string-empty-p type)))
+                   collect type))))
     (if types
         (format "Enclosure: %s" (string-join types ", "))
       "Has enclosure")))
@@ -447,7 +422,7 @@ return an absolute Emacs time value or nil, without scheduling work."
   "Return an enclosure indicator for CONTEXT."
   (when-let* ((enclosures
                (elfeed-entry-enclosures
-                (tessera-elfeed-search--entry context)))
+                (tessera-entry-context-object context)))
               (glyph
                (tessera-glyph-resolve
                 'enclosure tessera-elfeed-search--glyph-defaults
@@ -461,17 +436,15 @@ return an absolute Emacs time value or nil, without scheduling work."
 (defun tessera-elfeed-search--tags (context)
   "Return the interactive textual tag segment for CONTEXT."
   (when-let* ((tags
-               (delq 'unread
-                     (copy-sequence
-                      (elfeed-entry-tags
-                       (tessera-elfeed-search--entry context))))))
+               (remq 'unread
+                     (elfeed-entry-tags
+                      (tessera-entry-context-object context)))))
     (concat
      (propertize "(" 'face 'default 'mouse-face 'default)
      (mapconcat
       (lambda (tag)
         (propertize (symbol-name tag)
                     'face 'tessera-elfeed-search-tag-face
-                    'mouse-face 'highlight
                     'elfeed-tag tag
                     'follow-link [elfeed-tag]))
       tags
@@ -480,17 +453,16 @@ return an absolute Emacs time value or nil, without scheduling work."
 
 (defun tessera-elfeed-search--date (context)
   "Return the interactive date segment for CONTEXT."
-  (let ((date (tessera--valid-time
-               (elfeed-entry-date
-                (tessera-elfeed-search--entry context)))))
-    (elfeed-add-properties
-     (if date (elfeed-search-format-date date) "Unknown")
+  (let* ((raw (elfeed-entry-date
+               (tessera-entry-context-object context)))
+         (valid (tessera--valid-time raw)))
+    (propertize
+     (if valid (elfeed-search-format-date raw) "Unknown")
      'face (if (eq (tessera-elfeed-search--select-status context)
                    'unread)
                'tessera-elfeed-search-unread-date-face
              'tessera-elfeed-search-date-face)
-     'mouse-face (and date 'highlight)
-     'follow-link (and date [elfeed-date]))))
+     'follow-link (and valid [elfeed-date]))))
 
 ;;;; Layout registration
 
@@ -534,7 +506,6 @@ return an absolute Emacs time value or nil, without scheduling work."
    :month-glyph #'tessera-elfeed-search--month-glyph
    :month-warning-segment
    #'tessera-elfeed-search--month-warning-segment
-   :month-goto #'tessera-elfeed-search--month-goto
    :segments
    '((title . tessera-elfeed-search--title)
      (feed . tessera-elfeed-search--feed)
@@ -562,14 +533,10 @@ return an absolute Emacs time value or nil, without scheduling work."
     (unless (eq tessera-elfeed-search--months-dirty t)
       (tessera--month-clear-display))
     (setq tessera-elfeed-search--months-dirty t)
-    (let ((rendered
-           (tessera-entry-render
-            'elfeed-search entry
-            (get-buffer-window (current-buffer)))))
-      ;; A single-entry update retains the native terminating newline.
-      (tessera-entry-clear-layout start (min (point-max) (1+ start)))
+    (let ((rendered (tessera-entry-render 'elfeed-search entry)))
       (insert rendered)
-      (when (eq (char-after) ?\n)
+      ;; A single-entry update retains the native terminating newline.
+      (when single
         (tessera-entry-apply-layout start (point)))
       (when (and groups single
                  (tessera-elfeed-search--month-enabled-p)
@@ -584,7 +551,7 @@ return an absolute Emacs time value or nil, without scheduling work."
 (defun tessera-elfeed-search--refresh ()
   "Refresh the current Elfeed search buffer."
   (when (derived-mode-p 'elfeed-search-mode)
-    (elfeed-search-update :force)))
+    (elfeed-search--update-immediately (current-buffer) :resize)))
 
 (defun tessera-elfeed-search--style-separators ()
   "Keep native separator strings from inheriting an icon font."
@@ -602,33 +569,94 @@ return an absolute Emacs time value or nil, without scheduling work."
 
 (defun tessera-elfeed-search--restore-separators ()
   "Restore native separator strings when disabling the adapter."
-  (dolist (overlay (overlays-in (point-min) (point-max)))
-    (when-let* ((original
-                 (overlay-get overlay
-                              'tessera-elfeed-search-separator)))
-      (overlay-put overlay 'before-string original)
-      (overlay-put overlay 'tessera-elfeed-search-separator nil))))
+  (save-restriction
+    (widen)
+    (dolist (overlay (overlays-in (point-min) (point-max)))
+      (when-let* ((original
+                   (overlay-get overlay
+                                'tessera-elfeed-search-separator)))
+        (overlay-put overlay 'before-string original)
+        (overlay-put overlay
+                     'tessera-elfeed-search-separator nil)))))
+
+(defun tessera-elfeed-search--anchor-truncated-footer ()
+  "Insert a zero-width anchor before Elfeed's truncation footer.
+Keep a collapsed trailing month heading's overlay outside the
+button's `mouse-face' span."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (when (< (point-min) (point-max))
+        (goto-char (1- (point-max)))
+        (when-let*
+            ((bol (pos-bol))
+             (max (or (get-text-property
+                       (point) 'elfeed-search--truncated)
+                      (get-text-property
+                       bol 'elfeed-search--truncated)))
+             ((not (get-text-property
+                    bol 'tessera-elfeed-search--footer-anchor))))
+          (with-silent-modifications
+            (goto-char bol)
+            (insert
+             (propertize
+              " "
+              'display '(space :width 0)
+              'face 'default
+              'mouse-face (list :inherit nil)
+              'keymap tessera-elfeed-search--footer-anchor-map
+              'elfeed-search--truncated max
+              'tessera-elfeed-search--footer-anchor t))))))))
+
+(defun tessera-elfeed-search--clear-footer-anchor ()
+  "Remove zero-width footer anchors inserted by Tessera."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (let ((pos (point-min)))
+        (with-silent-modifications
+          (while (setq pos
+                       (text-property-not-all
+                        pos (point-max)
+                        'tessera-elfeed-search--footer-anchor nil))
+            (let ((end
+                   (next-single-property-change
+                    pos 'tessera-elfeed-search--footer-anchor
+                    nil (point-max))))
+              (delete-region pos end))))))))
 
 ;;;; Content synchronization
+
+(defun tessera-elfeed-search--appearance (&optional copy)
+  "Return the current shared and month appearance settings.
+When COPY is non-nil, copy mutable settings for later comparison."
+  (list (tessera--entry-appearance nil nil copy)
+        (tessera-elfeed-search--month-enabled-p)))
 
 (defun tessera-elfeed-search--apply-layout ()
   "Attach layouts after Elfeed has inserted entry terminators."
   (when tessera-elfeed-search--active
     (tessera--header-line-changed)
-    (let ((inhibit-read-only t))
-      (save-excursion
-        (goto-char (point-min))
-        (while (< (point) (point-max))
-          (tessera-entry-apply-layout (point) (line-end-position))
-          (forward-line 1))))
+    (save-excursion
+      (goto-char (point-min))
+      (while (< (point) (point-max))
+        (when (and (get-text-property
+                    (point) 'tessera--entry-layout)
+                   (not (tessera-entry-layout-applied-p (point))))
+          (tessera-entry-apply-layout (point) (pos-eol)))
+        (forward-line 1)))
+    (tessera-elfeed-search--anchor-truncated-footer)
     (tessera-elfeed-search--style-separators)
     (setq tessera-elfeed-search--months-dirty t
-          tessera-elfeed-search--face-remapping
-          (copy-tree face-remapping-alist))
+          tessera-elfeed-search--appearance
+          (tessera-elfeed-search--appearance t))
     (tessera-elfeed-search--sync-months)
-    (tessera-entry-highlight-current)))
+    (unless (memq (current-buffer)
+                  tessera-elfeed-search--preserving-positions)
+      (tessera-month-reveal-point)
+      (tessera-entry-highlight-current))))
 
-(defun tessera-elfeed-search--sync-months (&optional _window)
+(defun tessera-elfeed-search--sync-months ()
   "Synchronize changed month metadata before display or navigation."
   (when (and tessera-elfeed-search--active
              tessera-elfeed-search--months-dirty)
@@ -638,31 +666,48 @@ return an absolute Emacs time value or nil, without scheduling work."
        (tessera-elfeed-search--month-enabled-p) 'latest))
     (setq tessera-elfeed-search--months-dirty nil)))
 
+(defun tessera-elfeed-search--position-identity (position)
+  "Return the entry or footer row identity at line start POSITION."
+  (or (get-text-property position 'elfeed-entry)
+      (when (get-text-property position 'elfeed-search--truncated)
+        (cons 'truncated (1- (line-number-at-pos position t))))))
+
 (defun tessera-elfeed-search--call-preserving-positions
     (function &rest args)
   "Call FUNCTION with ARGS over all entries, preserving positions."
   (let ((entries elfeed-search-entries)
-        (positions (tessera--entry-save-positions 'elfeed-entry)))
+        (positions
+         (tessera-entry-save-positions
+          #'tessera-elfeed-search--position-identity)))
     (unwind-protect
-        (progn
+        (let ((tessera-elfeed-search--preserving-positions
+               (cons (current-buffer)
+                     tessera-elfeed-search--preserving-positions)))
           (widen)
           (apply function args))
       ;; Native full redraws synchronize every window both now
       ;; and before redisplay.  Keep their positions independent.
-      (when elfeed--position-restore-wpoint
+      (when (bound-and-true-p elfeed--position-restore-wpoint)
         (remove-hook 'pre-redisplay-functions
                      elfeed--position-restore-wpoint t)
         (setq elfeed--position-restore-wpoint nil))
-      (tessera--entry-restore-positions
+      (tessera-entry-restore-positions
        positions
-       (lambda (entry)
-         ;; Look up the old row only if its entry disappeared.
-         (when-let* ((index
-                      (cl-position entry entries :test #'eq)))
-           (save-excursion
-             (goto-char (point-min))
-             (forward-line index)
-             (point))))))))
+       (lambda (saved)
+         (if (eq (car-safe saved) 'truncated)
+             (save-excursion
+               (goto-char (point-min))
+               (forward-line (cdr saved))
+               (point))
+           (or (text-property-any
+                (point-min) (point-max) 'elfeed-entry saved)
+               ;; Look up the old row only if its entry disappeared.
+               (when-let* ((index
+                            (cl-position saved entries :test #'eq)))
+                 (save-excursion
+                   (goto-char (point-min))
+                   (forward-line index)
+                   (point))))))))))
 
 (defun tessera-elfeed-search--redraw (function buffer &rest args)
   "Call native redraw FUNCTION for BUFFER with ARGS.
@@ -673,20 +718,31 @@ and native window resizing initiated from another buffer."
                  'tessera-elfeed-search--active buffer)))
       (apply function buffer args)
     (with-current-buffer buffer
-      (prog1
-          (apply #'tessera-elfeed-search--call-preserving-positions
-                 function buffer args)
-        ;; Native redraw hooks run in another window's point context.
-        (tessera-month-reveal-point)
-        (tessera-entry-highlight-current)))))
+      (setq tessera--month-enabled
+            (tessera-elfeed-search--month-enabled-p))
+      (tessera-elfeed-search--update-date-separator))
+    (if (memq buffer tessera-elfeed-search--preserving-positions)
+        (apply function buffer args)
+      (with-current-buffer buffer
+        (unwind-protect
+            (apply #'tessera-elfeed-search--call-preserving-positions
+                   function buffer args)
+          ;; Native redraw hooks run in another window's context.
+          (tessera-month-reveal-point)
+          (tessera-entry-highlight-current))))))
 
 (defun tessera-elfeed-search--prepare (&optional _window)
-  "Redraw changed fonts and synchronize months before display."
-  (when tessera-elfeed-search--active
-    (unless (equal face-remapping-alist
-                   tessera-elfeed-search--face-remapping)
-      (elfeed-search--update-immediately (current-buffer) :resize))
-    (tessera-elfeed-search--sync-months)))
+  "Sync appearance, months, and current entry state for display.
+Suitable for `post-command-hook' and `pre-redisplay-functions'."
+  (when (and tessera-elfeed-search--active
+             (not (memq (current-buffer)
+                        tessera-elfeed-search--preserving-positions)))
+    (unless (equal (tessera-elfeed-search--appearance)
+                   tessera-elfeed-search--appearance)
+      (tessera-elfeed-search--refresh-active))
+    (tessera-elfeed-search--sync-months)
+    (tessera-month-reveal-point)
+    (tessera-entry-highlight-current)))
 
 (defun tessera-elfeed-search--update-entries (function &rest entries)
   "Call native update FUNCTION for ENTRIES and restore display state.
@@ -700,13 +756,8 @@ navigation."
                function entries)
       (tessera--header-line-changed)
       (tessera-elfeed-search--sync-months)
+      (tessera-month-reveal-point)
       (tessera-entry-highlight-current))))
-
-(defun tessera-elfeed-search--post-command ()
-  "Reveal a hidden target and update the current entry face."
-  (tessera-elfeed-search--prepare)
-  (tessera-month-reveal-point)
-  (tessera-entry-highlight-current))
 
 ;;;; Header line providers
 
@@ -775,13 +826,7 @@ navigation."
 (defun tessera-elfeed-search--update-notify ()
   "Refresh registered headers, coalescing synchronous batch changes."
   (when (zerop tessera-elfeed-search--batch-depth)
-    (dolist (buffer tessera--header-line-buffers)
-      (when (buffer-live-p buffer)
-        (with-current-buffer buffer
-          (when (and (eq tessera--header-line-view 'elfeed-search)
-                     tessera-elfeed-search--active
-                     tessera-header-line-enabled)
-            (force-mode-line-update)))))))
+    (tessera--header-line-notify 'elfeed-search)))
 
 (defun tessera-elfeed-search--request-finished (token success)
   "Complete observed request TOKEN, recording SUCCESS.
@@ -811,9 +856,11 @@ parsing, native hooks, or request ordering."
         (queued (elfeed-queue-count-total))
         finished dispatched)
     (when (and (null tessera-elfeed-search--requests)
-               (zerop tessera-elfeed-search--batch-depth))
+               (or (zerop tessera-elfeed-search--batch-depth)
+                   (not tessera-elfeed-search--batch-started)))
       (setq tessera-elfeed-search--update-failed nil))
-    (setq tessera-elfeed-search--batch-started t)
+    (when (> tessera-elfeed-search--batch-depth 0)
+      (setq tessera-elfeed-search--batch-started t))
     (push token tessera-elfeed-search--requests)
     (tessera-elfeed-search--update-notify)
     (unwind-protect
@@ -849,41 +896,34 @@ parsing, native hooks, or request ordering."
 
 (defun tessera-elfeed-search--observe-batch (function &rest args)
   "Observe FUNCTION dispatching a native batch with ARGS."
-  (when (and (null tessera-elfeed-search--requests)
-             (zerop tessera-elfeed-search--batch-depth))
-    (setq tessera-elfeed-search--update-failed nil))
-  (unwind-protect
+  (if (> tessera-elfeed-search--batch-depth 0)
       (let ((tessera-elfeed-search--batch-depth
-             (1+ tessera-elfeed-search--batch-depth))
-            (tessera-elfeed-search--batch-started nil))
-        (unwind-protect
-            (apply function args)
-          (when (and tessera-elfeed-search--batch-started
-                     (null tessera-elfeed-search--requests))
-            (setq tessera-elfeed-search--last-update
-                  (current-time)))))
-    (tessera-elfeed-search--update-notify)))
+             (1+ tessera-elfeed-search--batch-depth)))
+        (apply function args))
+    (unwind-protect
+        (let ((tessera-elfeed-search--batch-depth 1)
+              (tessera-elfeed-search--batch-started nil))
+          (unwind-protect
+              (apply function args)
+            (when (and tessera-elfeed-search--batch-started
+                       (null tessera-elfeed-search--requests))
+              (setq tessera-elfeed-search--last-update
+                    (current-time)))))
+      (tessera-elfeed-search--update-notify))))
 
 (defun tessera-elfeed-search--header-line-track (enable)
   "Observe native update batches when ENABLE is non-nil."
-  (if enable
-      (advice-add 'elfeed-unjam :after
-                  #'tessera-elfeed-search--cancel-update)
-    (advice-remove 'elfeed-unjam
-                   #'tessera-elfeed-search--cancel-update)
+  (tessera--toggle-advices
+   enable
+   `((elfeed-unjam :after ,#'tessera-elfeed-search--cancel-update)
+     (elfeed--update-feed
+      :around ,#'tessera-elfeed-search--observe-update)
+     ((elfeed-update elfeed-update-background
+                     elfeed-search-fetch-visible)
+      :around ,#'tessera-elfeed-search--observe-batch)))
+  (unless enable
     (setq tessera-elfeed-search--requests nil
-          tessera-elfeed-search--update-failed nil))
-  (if enable
-      (advice-add 'elfeed--update-feed :around
-                  #'tessera-elfeed-search--observe-update)
-    (advice-remove 'elfeed--update-feed
-                   #'tessera-elfeed-search--observe-update))
-  (dolist (function '(elfeed-update elfeed-update-background))
-    (if enable
-        (advice-add function :around
-                    #'tessera-elfeed-search--observe-batch)
-      (advice-remove function
-                     #'tessera-elfeed-search--observe-batch))))
+          tessera-elfeed-search--update-failed nil)))
 
 (defun tessera-elfeed-search--header-line-enable ()
   "Attach the four-region header to this native view."
@@ -896,12 +936,6 @@ parsing, native hooks, or request ordering."
       . tessera-elfeed-search-header-line-statistics-function))))
 
 ;;;; Native navigation
-
-(defun tessera-elfeed-search--entry-at-point ()
-  "Return the native Elfeed entry on the current line."
-  (let ((position (line-beginning-position)))
-    (when (< position (point-max))
-      (get-text-property position 'elfeed-entry))))
 
 (defun tessera-elfeed-search--position-point ()
   "Place point at the selected entry's title anchor."
@@ -917,9 +951,15 @@ Return nil when the requested logical Elfeed entry does not exist."
         (tessera--month-visible-entry-position
          (if (> lines 0) 1 -1) (abs lines))
       (save-excursion
-        (when (and (zerop (forward-line lines))
-                   (tessera-elfeed-search--entry-at-point))
-          (point))))))
+        (let ((step (if (> lines 0) 1 -1))
+              (remaining (abs lines)))
+          (while (and (> remaining 0)
+                      (zerop (forward-line step))
+                      (bolp))
+            (when (elfeed-search-selected t)
+              (setq remaining (1- remaining))))
+          (when (zerop remaining)
+            (point)))))))
 
 (defun tessera-elfeed-search--move (lines)
   "Move point LINES logical Elfeed entries when the target exists."
@@ -945,48 +985,53 @@ Return nil when the requested logical Elfeed entry does not exist."
 
 (defun tessera-elfeed-search--navigation (enable)
   "Install navigation integration when ENABLE is non-nil."
+  (tessera--toggle-advices
+   enable
+   `((elfeed-search-update-entry
+      :around ,#'tessera-elfeed-search--update-entries)
+     (elfeed-search--update-immediately
+      :around ,#'tessera-elfeed-search--redraw)))
   (if enable
-      (advice-add 'elfeed-search-update-entry :around
-                  #'tessera-elfeed-search--update-entries)
-    (advice-remove 'elfeed-search-update-entry
-                   #'tessera-elfeed-search--update-entries))
-  (if enable
-      (advice-add 'elfeed-search--update-immediately :around
-                  #'tessera-elfeed-search--redraw)
-    (advice-remove 'elfeed-search--update-immediately
-                   #'tessera-elfeed-search--redraw))
-  (if enable
-      (add-to-list 'emulation-mode-map-alists
-                   'tessera-elfeed-search--emulation-map-alist)
-    (setq emulation-mode-map-alists
-          (delq 'tessera-elfeed-search--emulation-map-alist
-                emulation-mode-map-alists))))
+      (add-to-list 'minor-mode-map-alist
+                   (cons 'tessera-elfeed-search--active
+                         tessera-elfeed-search--navigation-map))
+    (setq minor-mode-map-alist
+          (assq-delete-all 'tessera-elfeed-search--active
+                           minor-mode-map-alist))))
 
 (defun tessera-elfeed-search--acquire-navigation ()
-  "Register one buffer as a navigation integration user."
-  (when (zerop tessera-elfeed-search--navigation-users)
-    (tessera-elfeed-search--navigation t))
-  (setq tessera-elfeed-search--navigation-users
-        (1+ tessera-elfeed-search--navigation-users)))
+  "Register the current buffer as a navigation integration user."
+  (tessera--shared-resource-update
+   'tessera-elfeed-search--navigation-users (current-buffer) t
+   #'tessera-elfeed-search--navigation))
 
 (defun tessera-elfeed-search--release-navigation ()
-  "Unregister one buffer from the navigation integration."
-  (when (> tessera-elfeed-search--navigation-users 0)
-    (setq tessera-elfeed-search--navigation-users
-          (1- tessera-elfeed-search--navigation-users)))
-  (when (zerop tessera-elfeed-search--navigation-users)
-    (tessera-elfeed-search--navigation nil)))
+  "Unregister the current buffer from the navigation integration."
+  (tessera--shared-resource-update
+   'tessera-elfeed-search--navigation-users (current-buffer) nil
+   #'tessera-elfeed-search--navigation))
+
+(defun tessera-elfeed-search--release-all-navigation ()
+  "Release shared navigation integration for all search buffers."
+  (tessera--shared-resource-update
+   'tessera-elfeed-search--navigation-users nil nil
+   #'tessera-elfeed-search--navigation))
 
 ;;;; Configuration changes
 
+(defun tessera-elfeed-search--refresh-active ()
+  "Refresh the current Elfeed search buffer when Tessera is active."
+  (when tessera-elfeed-search--active
+    (setq-local tessera--month-enabled
+                (tessera-elfeed-search--month-enabled-p))
+    (tessera-elfeed-search--update-date-separator)
+    (tessera-elfeed-search--refresh)))
+
 (defun tessera-elfeed-search--glyphs-changed (option)
-  "Refresh active elfeed views after glyph OPTION changes.
+  "Refresh active Elfeed views after glyph OPTION changes.
 Nil means explicitly refresh all glyphs and their hover faces."
-  (when (or (null option)
-            (memq option '(tessera-elfeed-search-glyphs
-                           tessera-month-glyphs
-                           tessera-entry-ellipsis
-                           tessera-glyph-style tessera-glyph-color)))
+  (when (tessera--glyph-option-relevant-p
+         option 'tessera-elfeed-search-glyphs)
     (tessera-elfeed-search--months-changed nil)))
 
 (defun tessera-elfeed-search--months-changed (option)
@@ -995,58 +1040,55 @@ Nil requests a full refresh, including glyphs."
   (when (or (null option)
             (memq option '(tessera-month-grouping
                            tessera-elfeed-search-month-grouping)))
-    (when (gethash 'elfeed-search tessera--entry-backends)
-      (tessera-elfeed-search--register))
-    (save-selected-window
-      (tessera--map-mode-buffers
-       'elfeed-search-mode
-       (lambda ()
-         (when tessera-elfeed-search--active
-           (setq-local tessera--month-enabled
-                       (tessera-elfeed-search--month-enabled-p))
-           (tessera-elfeed-search--update-date-separator)
-           (elfeed-search--update-immediately
-            (current-buffer) :resize)))))))
+    (tessera--refresh-backend-views
+     'elfeed-search 'elfeed-search-mode
+     #'tessera-elfeed-search--refresh-active
+     (when (null option)
+       #'tessera-elfeed-search--register))))
 
 ;;;; Buffer lifecycle
 
 (defun tessera-elfeed-search--kill-buffer ()
   "Release navigation resources before killing this search buffer."
   (when tessera-elfeed-search--active
-    (setq tessera-elfeed-search--active nil
-          tessera-elfeed-search--emulation-map-alist nil)
+    (setq tessera-elfeed-search--active nil)
     (tessera-elfeed-search--release-navigation)))
 
-(defun tessera-elfeed-search--restore-native-state
-    (release-navigation)
-  "Restore native state in the current Elfeed search buffer.
-When RELEASE-NAVIGATION is non-nil, release this buffer's shared
-navigation registration."
-  (tessera--header-line-disable)
-  (setq tessera-elfeed-search--active nil
-        tessera-elfeed-search--emulation-map-alist nil)
-  (tessera--restore-settings
-   tessera-elfeed-search--saved-settings)
-  (remove-hook 'elfeed-search-update-hook
-               #'tessera-elfeed-search--apply-layout t)
-  (remove-hook 'post-command-hook
-               #'tessera-elfeed-search--post-command t)
-  (remove-hook 'pre-redisplay-functions
-               #'tessera-elfeed-search--prepare t)
-  (remove-hook 'change-major-mode-hook
-               #'tessera-elfeed-search--disable t)
-  (remove-hook 'kill-buffer-hook
-               #'tessera-elfeed-search--kill-buffer t)
-  (tessera-entry-clear-current)
-  (tessera-month-clear)
-  (tessera-entry-clear-layout)
-  (tessera-elfeed-search--restore-separators)
-  (setq tessera-elfeed-search--saved-settings nil
-        tessera-elfeed-search--face-remapping nil
-        tessera-elfeed-search--months-dirty nil
-        tessera-elfeed-search--month-separator-hidden nil)
-  (when release-navigation
+(defun tessera-elfeed-search--restore-native-state ()
+  "Restore native state in the current Elfeed search buffer."
+  (unwind-protect
+      (progn
+        (tessera--header-line-disable)
+        (setq tessera-elfeed-search--active nil)
+        (tessera--restore-settings
+         tessera-elfeed-search--saved-settings)
+        (remove-hook 'elfeed-search-update-hook
+                     #'tessera-elfeed-search--apply-layout t)
+        (remove-hook 'post-command-hook
+                     #'tessera-elfeed-search--prepare t)
+        (remove-hook 'pre-redisplay-functions
+                     #'tessera-elfeed-search--prepare t)
+        (remove-hook 'change-major-mode-hook
+                     #'tessera-elfeed-search--teardown t)
+        (remove-hook 'kill-buffer-hook
+                     #'tessera-elfeed-search--kill-buffer t)
+        (tessera-entry-clear-current)
+        (tessera-month-clear)
+        (save-restriction
+          (widen)
+          (tessera-entry-clear-layout)
+          (tessera-elfeed-search--clear-footer-anchor)
+          (tessera-elfeed-search--restore-separators))
+        (setq tessera-elfeed-search--saved-settings nil
+              tessera-elfeed-search--appearance nil
+              tessera-elfeed-search--months-dirty nil
+              tessera-elfeed-search--month-separator-hidden nil))
     (tessera-elfeed-search--release-navigation)))
+
+(defun tessera-elfeed-search--teardown ()
+  "Restore native state without redrawing on a major-mode change."
+  (when tessera-elfeed-search--active
+    (tessera-elfeed-search--restore-native-state)))
 
 (defun tessera-elfeed-search--enable ()
   "Enable Tessera rendering in the current Elfeed search buffer."
@@ -1057,7 +1099,7 @@ navigation registration."
            '(elfeed-search-print-entry-function
              tessera-entry-layout
              elfeed-search-separator-date-format)))
-    (let (completed navigation-acquired)
+    (let (completed)
       (unwind-protect
           (progn
             (setq-local elfeed-search-print-entry-function
@@ -1069,41 +1111,32 @@ navigation registration."
             (add-hook 'elfeed-search-update-hook
                       #'tessera-elfeed-search--apply-layout t t)
             (add-hook 'post-command-hook
-                      #'tessera-elfeed-search--post-command nil t)
+                      #'tessera-elfeed-search--prepare nil t)
             (add-hook 'pre-redisplay-functions
                       #'tessera-elfeed-search--prepare nil t)
             (add-hook 'change-major-mode-hook
-                      #'tessera-elfeed-search--disable nil t)
+                      #'tessera-elfeed-search--teardown nil t)
             (add-hook 'kill-buffer-hook
                       #'tessera-elfeed-search--kill-buffer nil t)
-            (setq tessera-elfeed-search--active t
-                  tessera-elfeed-search--emulation-map-alist
-                  (list
-                   (cons
-                    'tessera-elfeed-search--active
-                    tessera-elfeed-search--navigation-map)))
+            (setq tessera-elfeed-search--active t)
             (tessera-elfeed-search--acquire-navigation)
-            (setq navigation-acquired t)
             (tessera-elfeed-search--refresh)
             (tessera-elfeed-search--header-line-enable)
             (setq completed t))
         (unless completed
           (condition-case nil
               (progn
-                (tessera-elfeed-search--restore-native-state
-                 navigation-acquired)
-                (tessera-elfeed-search--refresh))
+                (tessera-elfeed-search--restore-native-state)
+                (tessera-elfeed-search--call-preserving-positions
+                 #'tessera-elfeed-search--refresh))
             (error nil)))))))
 
 (defun tessera-elfeed-search--disable ()
   "Disable Tessera rendering in the current Elfeed search buffer."
   (when tessera-elfeed-search--active
-    (tessera-elfeed-search--restore-native-state t)
-    (condition-case error-data
-        (tessera-elfeed-search--refresh)
-      (error
-       (ignore-errors (tessera-elfeed-search--refresh))
-       (signal (car error-data) (cdr error-data))))))
+    (tessera-elfeed-search--restore-native-state)
+    (tessera-elfeed-search--call-preserving-positions
+     #'tessera-elfeed-search--refresh)))
 
 (provide 'tessera-elfeed-search)
 ;;; tessera-elfeed-search.el ends here
