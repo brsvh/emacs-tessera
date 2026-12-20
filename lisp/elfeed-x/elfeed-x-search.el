@@ -14,16 +14,12 @@
 ;;; Code:
 
 (require 'elfeed-x)
-(require 'seq)
 
-(declare-function elfeed--position-save "elfeed-lib")
-(declare-function elfeed--position-restore "elfeed-lib")
 (declare-function elfeed-search-selected "elfeed-search")
 (declare-function elfeed-search-update-entry "elfeed-search")
-(declare-function elfeed-untag "elfeed")
+(declare-function elfeed-untag "elfeed-db")
 (declare-function elfeed-show-entry "elfeed-show")
 
-(defvar elfeed-show-entry)
 (defvar elfeed-show-entry-switch)
 
 (defgroup elfeed-x-search nil
@@ -38,16 +34,19 @@ The default follows Elfeed Search's native `n' and `p' commands."
   :type '(repeat symbol)
   :group 'elfeed-x-search)
 
+(defun elfeed-x-search--article-window-p (window)
+  "Return non-nil when WINDOW is a non-dedicated article window."
+  (and (window-live-p window)
+       (not (window-dedicated-p window))
+       (buffer-match-p '(derived-mode . elfeed-show-mode)
+                       (window-buffer window))))
+
 (defun elfeed-x-search--article-window ()
   "Return an article window on the selected frame, or nil.
 Use the first non-dedicated article window after the selected one
 in cyclic window order."
-  (seq-find
-   (lambda (window)
-     (and (not (window-dedicated-p window))
-          (with-current-buffer (window-buffer window)
-            (derived-mode-p 'elfeed-show-mode))))
-   (window-list)))
+  (get-window-with-predicate
+   #'elfeed-x-search--article-window-p 'nomini))
 
 (defun elfeed-x-search--follow ()
   "Show the entry at point after a configured navigation command."
@@ -59,17 +58,23 @@ in cyclic window order."
                          'elfeed-show-entry (window-buffer window)))
         (condition-case err
             (save-selected-window
-              (let ((position (elfeed--position-save 'elfeed-entry)))
-                (unwind-protect
-                    (save-excursion
+              (let ((search (current-buffer))
+                    (deactivate-mark deactivate-mark))
+                (when (and (save-selected-window
+                             (elfeed-untag entry 'unread))
+                           (buffer-live-p search))
+                  (let ((column (current-column)))
+                    (elfeed-search-update-entry entry)
+                    (when (and (> column 0) (= (point) (pos-bol)))
+                      (move-to-column column))))
+                (when (and (elfeed-x-search--article-window-p window)
+                           (buffer-live-p search))
+                  (with-selected-window window
+                    (with-current-buffer search
                       (let ((elfeed-show-entry-switch
                              (lambda (buffer)
                                (set-window-buffer window buffer))))
-                        (when (elfeed-untag entry 'unread)
-                          (elfeed-search-update-entry entry))
-                        (elfeed-show-entry entry)))
-                  (elfeed--position-restore
-                   'elfeed-entry position))))
+                        (elfeed-show-entry entry)))))))
           (error
            (message "Elfeed X follow: %s"
                     (error-message-string err))))))))
@@ -95,12 +100,12 @@ Disabling removes the hooks from existing and future Search buffers."
   (if elfeed-x-search-follow-mode
       (add-hook 'elfeed-search-mode-hook #'elfeed-x-search--enable)
     (remove-hook 'elfeed-search-mode-hook #'elfeed-x-search--enable))
-  (dolist (buffer (buffer-list))
+  (dolist (buffer
+           (match-buffers '(derived-mode . elfeed-search-mode)))
     (with-current-buffer buffer
-      (when (derived-mode-p 'elfeed-search-mode)
-        (if elfeed-x-search-follow-mode
-            (elfeed-x-search--enable)
-          (elfeed-x-search--disable))))))
+      (if elfeed-x-search-follow-mode
+          (elfeed-x-search--enable)
+        (elfeed-x-search--disable)))))
 
 (provide 'elfeed-x-search)
 ;;; elfeed-x-search.el ends here

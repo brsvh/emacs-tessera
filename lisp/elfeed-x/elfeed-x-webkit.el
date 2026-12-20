@@ -24,6 +24,8 @@
   :group 'elfeed-x
   :prefix "elfeed-x-webkit-")
 
+(defvar elfeed-x-webkit-mode)
+
 (defun elfeed-x-webkit--fit ()
   "Fit the current article's widget to a window displaying it.
 Prefer a window on the selected frame, then any other visible frame.
@@ -36,6 +38,11 @@ Do nothing when the article is hidden or has no widget."
                 (widget (xwidget-at (point-min))))
       (xwidget-webkit-adjust-size-to-window widget window))))
 
+(defun elfeed-x-webkit--install-hook ()
+  "Install the WebKit layout hook once `elfeed-show' is loaded."
+  (when elfeed-x-webkit-mode
+    (add-hook 'elfeed-show-update-hook #'elfeed-x-webkit--fit 90)))
+
 ;;;###autoload
 (define-minor-mode elfeed-x-webkit-mode
   "Toggle fitting Elfeed widgets to their article windows globally.
@@ -47,11 +54,15 @@ render hook and leaves the renderer and window layout unchanged."
   :group 'elfeed-x-webkit
   (if elfeed-x-webkit-mode
       (progn
-        (add-hook 'elfeed-show-update-hook #'elfeed-x-webkit--fit 90)
-        (dolist (buffer (buffer-list))
-          (with-current-buffer buffer
-            (elfeed-x-webkit--fit))))
-    (remove-hook 'elfeed-show-update-hook #'elfeed-x-webkit--fit)))
+        (eval-after-load 'elfeed-show
+          #'elfeed-x-webkit--install-hook)
+        (when (featurep 'xwidget-internal)
+          (dolist (buffer (match-buffers
+                           '(derived-mode . elfeed-show-mode)))
+            (with-current-buffer buffer
+              (elfeed-x-webkit--fit)))))
+    (when (boundp 'elfeed-show-update-hook)
+      (remove-hook 'elfeed-show-update-hook #'elfeed-x-webkit--fit))))
 
 (provide 'elfeed-x-webkit)
 ;;; elfeed-x-webkit.el ends here

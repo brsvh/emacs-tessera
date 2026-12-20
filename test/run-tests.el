@@ -17,6 +17,8 @@
 (unless noninteractive
   (user-error "Run this file in a batch Emacs process"))
 
+(set-language-environment "UTF-8")
+
 (defvar tessera-tests--package
   (or (getenv "TESSERA_TEST_PACKAGE") "tessera")
   "Package whose runtime regressions will run in this process.")
@@ -118,22 +120,13 @@
         (error "Start tests before loading `%s'" library))))
   (let ((after-load-functions
          (cons #'tessera-tests--check-library-source
-               after-load-functions))
-        (deferred
-         (when (equal tessera-tests--package "elfeed-x")
-           (seq-filter (lambda (library)
-                         (string-prefix-p "tessera" library))
-                       tessera-tests--libraries))))
-    (tessera-tests--load-libraries
-     (seq-difference tessera-tests--libraries deferred))
+               after-load-functions)))
+    (tessera-tests--load-libraries tessera-tests--libraries)
     (message "Testing %s %s from %s" tessera-tests--package
              (if package-path "bytecode" "source")
              (string-join library-directories ", "))
     (dolist (file (directory-files
                    test-directory t "-tests\\.el\\'"))
       (require (intern (file-name-base file)) file))
-    ;; Suites have now recorded the package's initial loading state.
-    ;; Load optional integration dependencies from the selected files.
-    (tessera-tests--load-libraries deferred)
     (ert-run-tests-batch-and-exit)))
 ;;; run-tests.el ends here
